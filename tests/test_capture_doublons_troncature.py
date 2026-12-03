@@ -890,12 +890,19 @@ class TestDedoublonnageTcpCasLimites:
         d(p, 0.001, False, TH_SYN | TH_ACK, 2000, 1001, tsval=500, decale=300)
         d(p, 0.002, True, TH_ACK, 1001, 2001, tsval=102, decale=800)
         d(p, 0.010, True, PA, 1001, 2001, b"q" * 100, tsval=110, decale=800)
-        s = 2001
+        d(p, 0.015, False, TH_ACK, 2001, 1101, b"r" * 1448, tsval=515, decale=300)
+        d(p, 0.016, True, TH_ACK, 1101, 3449, tsval=116, decale=800)
+        # Un keepalive et sa reponse : avec les copies gardees, quatre ACK
+        # identiques a la suite passaient pour une perte reclamee, et chaque
+        # copie de donnee qui suivait pour un renvoi.
+        d(p, 10.000, False, TH_ACK, 3448, 1101, tsval=10500, decale=300)
+        d(p, 10.001, True, TH_ACK, 1101, 3449, tsval=10101, decale=800)
+        s = 3449
         for i in range(20):
-            t = 0.050 + i * 0.005
-            d(p, t, False, TH_ACK, s, 1101, b"d" * 1448, tsval=550 + i, decale=300)
+            t = 10.050 + i * 0.005
+            d(p, t, False, TH_ACK, s, 1101, b"d" * 1448, tsval=10550 + i, decale=300)
             s += 1448
-            d(p, t + 0.001, True, TH_ACK, 1101, s, tsval=151 + i, decale=800)
+            d(p, t + 0.001, True, TH_ACK, 1101, s, tsval=10151 + i, decale=800)
         (fl, sig, fv), = _flux(_ecrit(tmp_path, "tsval6", p))
         assert fl.dup_capture_skipped == len(p) // 2
         assert sig.retrans_total == 0
