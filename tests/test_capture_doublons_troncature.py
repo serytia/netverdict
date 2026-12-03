@@ -34,8 +34,9 @@ NOM_LONG = "orders-db.prod.eu-west-1.rds.amazonaws.com"      # 42 caracteres
 
 
 # ------------------------------------------------------------------ fabriques
-def _udp4(ts, src, dst, sport, dport, charge, ip_id):
-    u = dpkt.udp.UDP(sport=sport, dport=dport, data=charge)
+def _udp4(ts, src, dst, sport, dport, charge, ip_id, somme=0):
+    # somme=0 : dpkt calcule la vraie somme de controle UDP a l'ecriture.
+    u = dpkt.udp.UDP(sport=sport, dport=dport, data=charge, sum=somme)
     u.ulen = 8 + len(charge)
     ip = dpkt.ip.IP(src=socket.inet_aton(src), dst=socket.inet_aton(dst),
                     p=dpkt.ip.IP_PROTO_UDP, ttl=64, id=ip_id)
@@ -679,6 +680,27 @@ class TestDoublonsUdpCasLimites:
         assert (coupe.stats.udp_dup_capture, len(coupe.udp_packets)) == (1, 1)
         assert (entier.stats.udp_dup_capture, len(entier.udp_packets)) == (0, 2)
 
+    def test_une_vue_plus_longue_complete_la_premiere(self, tmp_path, capsys):
+        # Deux requetes distinctes a 10 us, meme somme d'attente (hote
+        # emetteur), vues avec tag puis sans. A `-s 96` les vues taguees
+        # s'arretent quatre octets plus tot, juste avant l'octet qui separe
+        # les deux requetes ; les vues sans tag le montrent. Comparee a la
+        # seule vue courte, la seconde requete passait pour une troisieme
+        # copie de la premiere et l'alerte « service muet » disparaissait.
+        tete = b"OPTIONS sip:gw.example SIP/2.0\r\nCSeq: 101 OPTIONS\r\n"
+        assert len(tete) == 51
+        un, deux = tete + b"A" + b"x" * 40, tete + b"B" + b"x" * 40
+        a = _udp4(1.000000, CLIENT, SERVER, 5060, 5060, un, 0, somme=0x1c3f)
+        c = _udp4(1.000010, CLIENT, SERVER, 5060, 5060, deux, 0, somme=0x1c3f)
+        pkts = [_vlan(a), _vlan(c), _plus(a, 20e-6), _plus(c, 20e-6)]
+        for nom, snaplen in (("vues", None), ("vues96", 96)):
+            chemin = _ecrit(tmp_path, nom, pkts, snaplen=snaplen)
+            cap = read_capture(chemin)
+            assert (cap.stats.udp_dup_capture, len(cap.udp_packets)) == (2, 2), nom
+            code, d = _json(capsys, chemin)
+            assert code == 1, nom
+            assert [_ids(e) for e in d["udp"]] == [["udp-known-service-silent"]], nom
+
 
 class TestNomDnsCoupeCasLimites:
     NOM38 = "orders-db.prod.eu-west-1.internal.corp"
@@ -782,8 +804,73 @@ class TestNomDnsCoupeCasLimites:
         assert [_ids(e) for e in d["dns"]] == [["dns-clean"], ["dns-clean"]]
         assert [e["signals"]["attempts"] for e in d["dns"]] == [1, 1]
 
-    def _repli_tcp(self, nom_tcp):
-        tc = bytearray(_dns(0x2222, NOM_LONG, True, 0, None))
+    COURT = "api.prod.example"
+    LONG = COURT + ".backend.eu-west.services.example.test"
+
+    def _lues(self, capsys, tmp_path, nom, pkts):
+        """La meme capture lue en entier puis a `-s 96` : code retour,
+        regles et tentatives de chaque resolution, reponses orphelines."""
+        vus = []
+        for suffixe, snaplen in (("", None), ("96", 96)):
+            code, d = _json(capsys, _ecrit(tmp_path, nom + suffixe, pkts, snaplen=snaplen))
+            vus.append((code,
+                        sorted((_ids(e)[0], e["signals"]["attempts"]) for e in d["dns"]),
+                        d["stats"]["dns_orphelins"]))
+        return vus
+
+    def test_reponse_a_un_nom_plus_long_ne_ferme_pas_le_nom_court(self, tmp_path, capsys):
+        # La question se lit en entier. Une reponse tardive, meme port et
+        # meme identifiant, porte un nom qui COMMENCE pareil mais continue,
+        # et dont la fin est coupee. Un nom lu jusqu'au bout n'est le debut
+        # de rien : la question reste sans reponse, comme en capture entiere.
+        for i, repondeur in enumerate((RESOLVEUR, "10.0.0.54")):
+            pkts = [_udp4(0.000, CLIENT, RESOLVEUR, 54400, 53, _dns(0x4311, self.COURT), 700),
+                    _udp4(0.006, repondeur, CLIENT, 53, 54400,
+                          _dns(0x4311, self.LONG, True, 0, "10.1.2.3"), 900),
+                    _udp4(6.0, CLIENT, SERVER, 40001, 9999, b"x", 701)]
+            entier, coupe = self._lues(capsys, tmp_path, f"plus_long{i}", pkts)
+            assert entier == coupe == (1, [("dns-no-answer", 1)], 1), repondeur
+
+    def test_deux_sockets_au_meme_debut_de_nom_restent_deux_resolutions(self, tmp_path, capsys):
+        # Deux processus, deux noms qui ne different qu'apres la coupure,
+        # deux sockets, deux identifiants, 600 ms d'ecart. L'ecart d'un
+        # timeout ne suffit pas a en faire une reemission : le SERVFAIL du
+        # premier disparaissait derriere une « reponse apres reemission ».
+        un = "orders-db.prod.eu-west-1.internal.corp.example.net"
+        deux = "orders-db.prod.eu-west-1.internal.corp.example.org"
+        second = "10.0.0.54"
+        pkts = [_udp4(0.000, CLIENT, RESOLVEUR, 51001, 53, _dns(0x4001, un), 760),
+                _udp4(0.600, CLIENT, second, 52002, 53, _dns(0x4002, deux), 761),
+                _udp4(0.605, second, CLIENT, 53, 52002,
+                      _dns(0x4002, deux, True, 0, "10.1.2.4"), 960),
+                _udp4(0.900, RESOLVEUR, CLIENT, 53, 51001, _dns(0x4001, un, True, 2), 961)]
+        entier, coupe = self._lues(capsys, tmp_path, "deux_sockets", pkts)
+        assert entier == coupe == (1, [("dns-clean", 1), ("dns-servfail", 1)], 0)
+
+    def test_a_et_aaaa_coupes_dont_une_reponse_perdue(self, tmp_path, capsys):
+        # Le cas de terrain des noms longs : A et AAAA partent du meme
+        # socket, la reponse AAAA se perd, la libc renvoie LES DEUX
+        # questions cinq secondes plus tard avec les memes identifiants.
+        # Coupee ou non, la capture dit la meme chose : A repondue deux fois
+        # sans attendre, AAAA repondue apres reemission.
+        typee = TestDoublonsUdpCasLimites._typee
+        q_a, q_4 = typee(0x6001, NOM_LONG, 1), typee(0x6002, NOM_LONG, 28)
+        r_a = typee(0x6001, NOM_LONG, 1, True, "10.1.2.3")
+        r_4 = typee(0x6002, NOM_LONG, 28, True)
+        pkts = [_udp4(0.00000, CLIENT, RESOLVEUR, 54600, 53, q_a, 770),
+                _udp4(0.00001, CLIENT, RESOLVEUR, 54600, 53, q_4, 771),
+                _udp4(0.00400, RESOLVEUR, CLIENT, 53, 54600, r_a, 970),
+                _udp4(5.00000, CLIENT, RESOLVEUR, 54600, 53, q_a, 772),
+                _udp4(5.00001, CLIENT, RESOLVEUR, 54600, 53, q_4, 773),
+                _udp4(5.00400, RESOLVEUR, CLIENT, 53, 54600, r_a, 971),
+                _udp4(5.00401, RESOLVEUR, CLIENT, 53, 54600, r_4, 972)]
+        entier, coupe = self._lues(capsys, tmp_path, "course", pkts)
+        assert entier == coupe
+        assert [n for _regle, n in entier[1]] == [1, 1, 2] and entier[2] == 0
+        assert [r for r, n in entier[1] if n == 1] == ["dns-clean", "dns-clean"]
+
+    def _repli_tcp(self, nom_tcp, nom_udp=NOM_LONG):
+        tc = bytearray(_dns(0x2222, nom_udp, True, 0, None))
         tc[2] |= 0x02                                          # TC=1
         qt = _dns(0x2223, nom_tcp)
         rt = _dns(0x2223, nom_tcp, True, 0, "10.1.2.3")
@@ -792,7 +879,7 @@ class TestNomDnsCoupeCasLimites:
             _tcp(0.0000, CLIENT, RESOLVEUR, 55000, 53, TH_SYN, seq=1000),
             _tcp(0.0003, RESOLVEUR, CLIENT, 53, 55000, TH_SYN | TH_ACK, seq=2000, ack=1001),
             _tcp(0.0006, CLIENT, RESOLVEUR, 55000, 53, TH_ACK, seq=1001, ack=2001),
-            _udp4(5.000, CLIENT, RESOLVEUR, 54400, 53, _dns(0x2222, NOM_LONG), 710),
+            _udp4(5.000, CLIENT, RESOLVEUR, 54400, 53, _dns(0x2222, nom_udp), 710),
             _udp4(5.010, RESOLVEUR, CLIENT, 53, 54400, bytes(tc), 910),
             _tcp(5.012, CLIENT, RESOLVEUR, 55000, 53, PA, seq=1001, ack=2001,
                  payload=struct.pack(">H", len(qt)) + qt),
@@ -816,6 +903,17 @@ class TestNomDnsCoupeCasLimites:
                                        snaplen=96))
         assert code == 1
         assert any("dns-truncated-no-tcp-retry" in _ids(e) for e in d["dns"])
+
+    def test_repli_tcp_d_un_nom_plus_long_ne_compte_pas(self, tmp_path, capsys):
+        # Le nom UDP se lit en entier. La seule question qui passe ensuite
+        # sur la connexion TCP porte un nom qui commence pareil et continue :
+        # ce n'est pas son repli. Le vrai repli, lui, reste reconnu.
+        vus = []
+        for i, nom_tcp in enumerate((self.COURT, self.LONG)):
+            code, d = _json(capsys, _ecrit(tmp_path, f"repli_court{i}",
+                                           self._repli_tcp(nom_tcp, self.COURT), snaplen=96))
+            vus.append((code, any("dns-truncated-no-tcp-retry" in _ids(e) for e in d["dns"])))
+        assert vus == [(0, False), (1, True)]
 
     def test_nom_illisible_sans_coupure_n_est_pas_dit_coupe(self, tmp_path, capsys):
         # Datagramme capture en entier dont la question commence par un

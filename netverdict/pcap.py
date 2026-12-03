@@ -669,15 +669,22 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                     recents_udp.clear()   # capture non triee : on repart de la
                 while recents_udp and t_dgram - recents_udp[0][0] >= DUP_CAPTURE_WINDOW_S:
                     recents_udp.popleft()
-                doublon = False
-                for t0, cle0, ident0, len0, octets0 in recents_udp:
+                vu = None
+                for i, (t0, cle0, ident0, len0, octets0) in enumerate(recents_udp):
                     if (cle0 == cle_dup and ident0 == ident and len0 == charge_len
                             and abs(t_dgram - t0) < DUP_CAPTURE_WINDOW_S):
                         commun = min(len(octets0), len(octets))
                         if octets0[:commun] == octets[:commun]:
-                            doublon = True
+                            vu = i
                             break
-                if doublon:
+                if vu is not None:
+                    # La copie en montre plus que la premiere vue (elle est
+                    # coupee quatre octets plus loin) : on garde ses octets.
+                    # Un autre datagramme, identique sur la seule partie
+                    # courte, ne passera plus pour une troisieme copie.
+                    t0, cle0, ident0, len0, octets0 = recents_udp[vu]
+                    if len(octets) > len(octets0):
+                        recents_udp[vu] = (t0, cle0, ident0, len0, octets)
                     st.udp_dup_capture += 1
                     continue
                 recents_udp.append((t_dgram, cle_dup, ident, charge_len, octets))
