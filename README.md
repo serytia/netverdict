@@ -298,13 +298,22 @@ the tool you imagine; real execution describes the one that exists.
   identification and identical in the captured bytes, are counted once when
   their checksum does not tell them apart (capture taken on the sending
   host, checksum computed by the NIC).
-- RTT p95 polluted by delayed ACKs (~40-200 ms): min and p50 are reliable.
+- For each TCP connection, RTT is measured separately between the capture point
+  and each endpoint using handshakes and pure ACKs of data. Delayed ACKs can
+  still raise p95 on that leg.
   No rule therefore returns a NETWORK verdict on p95 alone. A high p95 is not
   ignored either: a healthy median with a significant tail produces an
   explicit AMBIGUOUS verdict ("latency spikes the capture cannot attribute")
   that names both possible causes — path jitter or delayed ACK — and gives
   what is needed to separate them. Neither a false network verdict, nor a
   false "transport healthy".
+- Path jitter can only be judged within one connection: it takes several
+  measurements on the same leg. Short connections (one or two measurements
+  each) captured under jitter each come out as "transport healthy": the lab
+  `jitter` scenario (8 short HTTP requests under `netem delay 60ms 50ms`) is
+  in that case and is no longer flagged on latency. Versions up to 0.9.0
+  flagged it by comparing the two directions of the path, which also blamed
+  any slow but stable link.
 - Client/server direction estimated heuristically if the capture starts
   mid-session (flagged in the report).
 - The host snapshot comes from a single machine (the one where the capture

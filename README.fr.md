@@ -360,13 +360,22 @@ imagine ; l'execution reelle decrit celui qui existe.
   dans les octets captures, ne sont comptes qu'une fois quand leur somme de
   controle ne les separe pas (capture sur l'hote emetteur, somme calculee
   par la carte).
-- RTT p95 pollue par les delayed ACK (~40-200 ms) : min et p50 sont fiables.
+- Pour chaque connexion TCP, le RTT est mesure separement entre le point de
+  capture et chaque extremite sur les poignees de main et les ACK purs de
+  donnees. Les ACK differes peuvent encore augmenter le p95 sur cette jambe.
   Aucune regle ne rend donc un verdict RESEAU sur le seul p95. En revanche un
   p95 eleve n'est pas ignore : une mediane saine avec une queue significative
   produit un verdict AMBIGU explicite (« pics de latence que la capture ne sait
   pas attribuer »), qui nomme les deux causes possibles — gigue du chemin ou
   delayed ACK — et donne de quoi les separer. Ni faux verdict reseau, ni faux
   « transport sain ».
+- Une gigue du chemin ne se juge qu'a l'interieur d'une connexion : il faut
+  plusieurs mesures sur la meme jambe. Des connexions courtes (une ou deux
+  mesures chacune) prises sous gigue sortent chacune « transport sain » : le
+  scenario `jitter` du laboratoire (8 requetes HTTP courtes sous `netem delay
+  60ms 50ms`) est dans ce cas et n'est plus signale en latence. Les versions
+  jusqu'a 0.9.0 le signalaient en comparant les deux sens du trajet, ce qui
+  accusait aussi tout lien lent mais stable.
 - Sens client/serveur estime par heuristique si la capture demarre en pleine
   session (signale dans le rapport).
 - Le snapshot hote vient d'une seule machine (celle ou on a lance la capture).
