@@ -387,10 +387,20 @@ def _debut(nom: str) -> str:
 
 
 def _noms_compatibles(a: str, b: str) -> bool:
-    """Deux lectures du MEME nom, coupees a des endroits differents : l'une
-    est le debut de l'autre."""
+    """Deux lectures du MEME nom. Une lecture coupee (elle finit par « ... »)
+    ne donne que le debut du nom : l'autre lecture doit commencer pareil. Un
+    nom lu jusqu'au bout, lui, n'est le debut de rien : `api.prod.example`
+    n'est pas `api.prod.example.backend...`, et la reponse a l'un ne ferme
+    pas la question de l'autre."""
+    coupe_a, coupe_b = a.endswith("..."), b.endswith("...")
     x, y = _clean(_debut(a)).lower(), _clean(_debut(b)).lower()
-    return x.startswith(y) or y.startswith(x)
+    if coupe_a and coupe_b:
+        return x.startswith(y) or y.startswith(x)
+    if coupe_a:
+        return y.startswith(x)
+    if coupe_b:
+        return x.startswith(y)
+    return x == y
 
 
 def _meme_nom(a: "DnsResolution", b: "DnsResolution") -> bool:
@@ -504,19 +514,37 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
         # question qui n'en a AUCUN (autre socket, autre txid, quelques
         # millisecondes d'ecart) est une resolution concurrente.
         #
-        # Nom coupe : le type n'est pas lisible, et getaddrinfo pose A et
-        # AAAA du meme nom sur le meme socket a quelques microsecondes. Le
-        # socket seul ne fait donc plus une reemission ; il faut le meme
-        # socket ET le meme txid, ou l'ecart d'un timeout.
-        coupe = m.qname is None
-        res = next((c for c in reversed(candidates)
-                    if c.response is None
-                    and m.ts - c.t_last_attempt <= NEW_RESOLUTION_GAP_S
-                    and (any((a.sport == m.sport and a.txid == m.txid) if coupe
-                             else (a.sport == m.sport or a.txid == m.txid)
-                             for a in c.attempts)
-                         or m.ts - c.t_last_attempt >= CONCURRENT_GAP_S)),
-                   None)
+        if m.qname is not None:
+            res = next((c for c in reversed(candidates)
+                        if c.response is None
+                        and m.ts - c.t_last_attempt <= NEW_RESOLUTION_GAP_S
+                        and (any(a.sport == m.sport or a.txid == m.txid
+                                 for a in c.attempts)
+                             or m.ts - c.t_last_attempt >= CONCURRENT_GAP_S)),
+                       None)
+        else:
+            # Nom coupe : la cle ne porte que le DEBUT du nom, et pas le type.
+            # Deux questions rangees ici peuvent donc etre deux noms
+            # differents (domaines de recherche, noms de service longs) ou A
+            # et AAAA du meme nom, que getaddrinfo pose sur le meme socket a
+            # quelques microsecondes. L'ecart d'un timeout ne suffit plus a
+            # faire une reemission, ni le socket seul :
+            # - meme socket ET meme txid : c'est le meme paquet renvoye ;
+            # - sinon, l'ecart d'un timeout ET un lien (socket ou txid).
+            # Une question deja repondue et reposee telle quelle (glibc
+            # renvoie A et AAAA quand une seule des deux reponses manque)
+            # ouvre une resolution neuve, comme en capture entiere.
+            recentes = [c for c in reversed(candidates)
+                        if c.response is None
+                        and m.ts - c.t_last_attempt <= NEW_RESOLUTION_GAP_S]
+            res = next((c for c in recentes
+                        if any(a.sport == m.sport and a.txid == m.txid
+                               for a in c.attempts)), None)
+            if res is None and not par_socket.get((k[0], m.sport, m.txid)):
+                res = next((c for c in recentes
+                            if m.ts - c.t_last_attempt >= CONCURRENT_GAP_S
+                            and any(a.sport == m.sport or a.txid == m.txid
+                                    for a in c.attempts)), None)
         if res is None:
             res = DnsResolution(client=k[0],
                                 qname=m.qname or m.qname_partial or "...",
