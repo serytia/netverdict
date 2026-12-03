@@ -153,6 +153,16 @@ STRINGS: dict[str, dict[str, str]] = {
         "fr": "nom resolu : {qname}",
         "en": "resolved name: {qname}",
     },
+    "report.dns_name_truncated": {
+        "fr": "nom coupe par le snaplen de la capture : question et reponse "
+              "sont appariees par leur identifiant de transaction. Dans les "
+              "commandes ci-dessous, remplacer ce debut de nom par le nom "
+              "entier (capturer avec un snaplen plus grand pour le lire)",
+        "en": "name cut by the capture snaplen: query and answer were "
+              "matched by their transaction ID. In the commands below, "
+              "replace this partial name with the full one (capture with a "
+              "larger snaplen to read it)",
+    },
     "report.dns_before_flow": {
         "fr": "precede de {ms:.0f} ms de resolution DNS pour {qname} — "
               "ce delai s'ajoute a ce que l'utilisateur a subi",

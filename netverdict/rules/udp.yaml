@@ -305,6 +305,10 @@ rules:
         - "icmp_count == 0"      # la moindre erreur ICMP interdit « sans erreur »
         - "icmp_retour == false" # y compris sur le chemin de retour
         - "dns_handled == false"
+        # Filet : sur le port 53, un echange que l'etage DNS n'a PAS su lire
+        # n'est pas un echange « sans erreur » - son code de reponse est
+        # peut-etre SERVFAIL. On se tait plutot que de rassurer.
+        - "is_dns_port == false"
     evidence:
       - "{pkts_c2s} datagramme(s) envoye(s), {pkts_s2c} recu(s), premiere reponse en {first_response_ms:.0f} ms"
     remediation: |

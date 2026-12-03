@@ -97,6 +97,8 @@ netverdict compare amont.pcap aval.pcap
 #   supposition. Les horloges des deux machines n'ont pas besoin d'etre
 #   synchronisees : le decalage est estime, et l'outil se tait sur la latence
 #   plutot que d'en inventer une quand il ne peut pas l'estimer.
+#   EXPERIMENTAL : lire « Limites connues » avant de se fier a un verdict
+#   RESEAU qui en sort.
 
 # Qui detenait la socket ? La reponse MEME SI le process est deja mort.
 netverdict analyze capture.pcap --audit /var/log/audit/audit.log   # Linux
@@ -330,12 +332,34 @@ imagine ; l'execution reelle decrit celui qui existe.
 - **DoH et DoT sont invisibles.** La resolution chiffree passe en TCP/443 ou
   TCP/853 et ressemble a n'importe quelle connexion.
 - Les reponses DNS sont les premieres victimes d'un snaplen serre :
-  `tcpdump -s 96` laisse 54 octets de payload, assez pour l'en-tete et la
-  question, rarement pour les enregistrements de reponse. La latence, les
-  reemissions et les codes de retour restent JUSTES (ils vivent dans les 12
-  premiers octets) ; les adresses resolues non, donc les flux ne peuvent pas
-  etre nommes. Le rapport le DIT au lieu de deviner - capturer avec
-  `capture.sh -s 256` pour les obtenir.
+  `tcpdump -s 96` laisse 54 octets de payload, assez pour l'en-tete et une
+  question courte, rarement pour les enregistrements de reponse. La latence,
+  les reemissions et les codes de retour restent JUSTES (ils vivent dans les
+  12 premiers octets) ; les adresses resolues non, donc les flux ne peuvent
+  pas etre nommes. Un nom de plus de 35 caracteres environ est coupe lui
+  aussi : question et reponse sont alors appariees par leur identifiant de
+  transaction, et le verdict affiche le debut du nom suivi de `...`. Le
+  rapport le DIT au lieu de deviner - capturer avec `capture.sh -s 256` pour
+  les obtenir.
+- `compare` est experimental : il apparie les segments par numero de
+  sequence et longueur exacts. Entre deux machines reelles, le decoupage
+  materiel (TSO, GSO, GRO) peut couper les memes octets differemment a
+  chaque point de capture, et `compare` annonce alors une perte qui n'a pas
+  eu lieu. Desactiver ce decoupage sur les interfaces de capture, ou prendre
+  un verdict RESEAU de `compare` comme une piste a confirmer.
+- Les doublons de capture (la meme trame vue deux fois par
+  `tcpdump -i any` sur un hote a pont ou a sous-interface VLAN) sont ecartes
+  quand deux paquets sont identiques dans tout ce qui en a ete lu, a moins de
+  100 µs d'ecart. Deux limites en decoulent. En IPv6, qui n'a pas
+  d'identifiant IP, des ACK dupliques emis en moins de 100 µs ne se
+  distinguent d'un tel doublon que par leurs blocs SACK : sans SACK, ou
+  quand le snaplen les coupe (`-i any -s 96` avec les horodatages TCP), ils
+  sont ecartes aussi et la perte qu'ils signalent peut passer inapercue ;
+  `capture.sh -s 256` garde ces blocs. En UDP, deux datagrammes distincts de
+  meme longueur, emis en moins de 100 µs sans identifiant IP et identiques
+  dans les octets captures, ne sont comptes qu'une fois quand leur somme de
+  controle ne les separe pas (capture sur l'hote emetteur, somme calculee
+  par la carte).
 - RTT p95 pollue par les delayed ACK (~40-200 ms) : min et p50 sont fiables.
   Aucune regle ne rend donc un verdict RESEAU sur le seul p95. En revanche un
   p95 eleve n'est pas ignore : une mediane saine avec une queue significative
