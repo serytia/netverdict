@@ -396,6 +396,9 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
             body.append(f"{m.title}\n", style="bold")
             for ev in m.evidence:
                 body.append(f"  * {ev}\n")
+            if ds.qname_truncated:
+                body.append(f"  * {t('report.dns_name_truncated', lang)}\n",
+                            style="yellow")
             suivants = noms_vers_flux.get((ds.qname, ds.client))
             if suivants:
                 body.append(f"  * {t('report.dns_leads_to', lang)}"
@@ -628,6 +631,7 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
                   "parse_errors": st.parse_errors,
                   "dns_unreadable": st.dns_unreadable,
                   "dns_orphelins": dns_orphelines,
+                  "udp_dup_capture_skipped": st.udp_dup_capture,
                   "linktype": st.linktype,
                   "mixed_linktypes": st.mixed_linktypes},
         "flows": [],

@@ -13,14 +13,11 @@ from typing import Iterable, Optional
 
 import dpkt
 
-from .pcap import Capture, IcmpEvent, TcpPkt
+from .pcap import DUP_CAPTURE_WINDOW_S, Capture, IcmpEvent, TcpPkt
 from .timeline import TimelineEvent
 
-# En dessous de ce delta, deux segments identiques (meme seq/len/ip_id) sont
-# un doublon de capture (le sniffer a vu la meme trame deux fois, classique
-# avec 'tcpdump -i any' sur un bridge), PAS une retransmission. Les confondre
-# fabriquerait de fausses pertes reseau — le pire faux positif possible ici.
-DUP_CAPTURE_WINDOW_S = 0.0001
+# DUP_CAPTURE_WINDOW_S vit dans pcap.py (les etages UDP et DNS s'en servent
+# aussi) ; le nom reste importable d'ici.
 
 
 @dataclass
@@ -54,6 +51,20 @@ def _canon_key(p: TcpPkt) -> tuple:
     return (a, b) if a <= b else (b, a)
 
 
+def _syn_du_flux(fl: Flow, syn: TcpPkt) -> bool:
+    """Ce SYN ouvre-t-il la connexion que `fl` porte deja ? Oui si un paquet
+    du meme emetteur commence a ISN+1, ou si un SYN/ACK acquitte ISN+1."""
+    suite = (syn.seq + 1) & 0xFFFFFFFF
+    for op in fl.pkts:
+        q = op.pkt
+        if (q.src, q.sport) == (syn.src, syn.sport):
+            if q.seq == suite:
+                return True
+        elif q.syn and q.ack_flag and q.ack == suite:
+            return True
+    return False
+
+
 def _is_dup_capture(flow_pkts: list[OrientedPkt], p: TcpPkt, from_client: bool) -> bool:
     # On ne regarde que le dernier paquet du meme sens : les doublons de
     # capture sont adjacents dans le temps par construction.
@@ -61,9 +72,28 @@ def _is_dup_capture(flow_pkts: list[OrientedPkt], p: TcpPkt, from_client: bool) 
         if op.from_client != from_client:
             continue
         q = op.pkt
-        return (q.seq == p.seq and q.payload_len == p.payload_len
+        if not (q.seq == p.seq and q.payload_len == p.payload_len
                 and q.ip_id == p.ip_id and q.flags == p.flags
-                and abs(p.ts - q.ts) < DUP_CAPTURE_WINDOW_S)
+                and abs(p.ts - q.ts) < DUP_CAPTURE_WINDOW_S):
+            return False
+        # Un identifiant IP non nul departage a lui seul : deux paquets
+        # distincts du meme emetteur n'ont jamais le meme. On n'en demande
+        # pas plus, et surtout pas l'egalite des options - un routeur qui
+        # reecrit le MSS ou les horodatages montre la meme trame avec des
+        # options differentes sur ses deux interfaces.
+        if p.ip_id:
+            return True
+        # Sans identifiant IP (IPv6, ou IPv4 « atomique » a identifiant 0,
+        # RFC 6864), il ne departage plus rien : deux ACK purs distincts a
+        # moins de 100 us etaient jetes. Une fenetre rouverte 40 us apres sa
+        # fermeture disparaissait (« zero window », HOTE, confiance haute,
+        # sur 0,04 ms de blocage) et trois ACK dupliques n'en faisaient plus
+        # qu'un, ce qui effacait la perte qu'ils reclamaient (revue du
+        # 03/12/2026). Le reste de l'en-tete doit alors etre identique : ACK,
+        # fenetre et options (blocs SACK). Sauf sur un SYN, dont le MSS est
+        # couramment reecrit en chemin.
+        return (q.ack == p.ack and q.win == p.win
+                and (p.syn or q.opts_crc == p.opts_crc))
     return False
 
 
@@ -133,6 +163,24 @@ def build_flows(cap: Capture) -> list[Flow]:
             precedent = isn_courant.get(k)
             if precedent is None:
                 isn_courant[k] = p.seq
+                # Premier SYN vu sur ce quadruplet alors qu'un flux y est deja
+                # ouvert : la capture a demarre au milieu d'une connexion,
+                # dont on n'a donc jamais vu l'ISN, et le port ephemere est
+                # recycle. C'est une NOUVELLE connexion, au meme titre que le
+                # cas « ISN different » ci-dessous - sans cette branche les
+                # deux sessions fusionnaient et ressortaient « 50 % de perte,
+                # RESEAU, confiance haute » sans une seule perte (revue du
+                # 12/08/2026, corrigee le 03/12/2026). Un flux qui ne porte
+                # encore que des paquets SYN n'est pas une connexion en
+                # cours : un SYN/ACK lu avant son SYN (capture sur plusieurs
+                # interfaces) doit rester avec lui. Et un SYN lu APRES des
+                # paquets de sa propre connexion (meme cause, ou deux
+                # captures fusionnees aux horloges decalees) se reconnait a
+                # son numero : le flux porte deja la suite de CET ISN.
+                if (fl is not None
+                        and any(not op.pkt.syn for op in fl.pkts)
+                        and not _syn_du_flux(fl, p)):
+                    fl = None
             elif p.seq != precedent:
                 isn_courant[k] = p.seq
                 fl = None                  # nouvelle connexion, meme quadruplet

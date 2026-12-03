@@ -129,6 +129,10 @@ class DnsMsg:
     ancount: int
     qname: Optional[str] = None
     qtype: Optional[int] = None
+    # Debut du nom quand le snaplen l'a coupe (qname reste None : un nom
+    # tronque n'est PAS le nom). Sert a l'affichage seulement, jamais a
+    # l'appariement.
+    qname_partial: Optional[str] = None
     answers: list[str] = field(default_factory=list)
     # Distinct de dns_truncated : ici c'est NOTRE capture qui a coupe (snaplen),
     # pas le serveur qui annonce une reponse trop grande pour UDP. Confondre
@@ -193,6 +197,26 @@ def _read_answers(buf: bytes) -> tuple[list[str], bool]:
     return out, True
 
 
+def _question_partielle(buf: bytes) -> Optional[str]:
+    """Ce qu'on a pu lire d'un nom coupe par le snaplen, suivi de « ... ».
+
+    Jamais utilise comme nom (voir _read_question) : c'est un repere pour
+    l'humain qui lit le verdict, rien d'autre."""
+    pos = _HDR_LEN
+    labels: list[str] = []
+    while pos < len(buf):
+        n = buf[pos]
+        if n == 0 or n & 0xC0:
+            return None                   # nom complet, ou compression : pas une coupe
+        pos += 1
+        labels.append(buf[pos:pos + n].decode("ascii", "replace"))
+        if pos + n > len(buf):
+            break
+        pos += n
+    lu = _clean(".".join(x for x in labels if x))
+    return (lu + "...") if lu else "..."
+
+
 def parse_dns_datagram(ts: float, src: str, dst: str, sport: int, dport: int,
                        payload: bytes,
                        declared_len: Optional[int] = None) -> Optional[DnsMsg]:
@@ -216,6 +240,8 @@ def parse_dns_datagram(ts: float, src: str, dst: str, sport: int, dport: int,
         dns_truncated=bool(flags & 0x0200),
         qdcount=qd, ancount=an,
         qname=qname, qtype=qtype,
+        qname_partial=(_question_partielle(payload)
+                       if (qd and qname is None) else None),
         answers=answers, answers_readable=lisible,
         capture_truncated=coupe,
     )
@@ -294,6 +320,9 @@ class DnsResolution:
     attempts: list[DnsMsg] = field(default_factory=list)
     response: Optional[DnsMsg] = None
     resolvers: list[str] = field(default_factory=list)
+    # Vrai quand le nom affiche n'est qu'un debut (question coupee par le
+    # snaplen) : la resolution a ete appariee par identifiant de transaction.
+    qname_truncated: bool = False
     # Vrai quand la capture se termine sans qu'aucune reponse ne soit arrivee :
     # la duree observee est alors une BORNE INFERIEURE, pas une mesure.
     capture_ends_first: bool = False
@@ -314,12 +343,29 @@ class DnsResolution:
         return self.attempts[-1].ts if self.attempts else 0.0
 
 
+# Marqueur de cle pour une question dont le nom est illisible. Un octet nul
+# ne peut pas figurer dans un nom DNS lu : aucune collision possible.
+_NOM_COUPE = "\x00coupe"
+
+
 def _cle(msg: DnsMsg) -> Optional[tuple]:
     """Identifie la resolution a laquelle un message appartient. Le client est
     l'emetteur de la question ; sur une reponse, c'est le destinataire."""
-    if msg.qname is None:
-        return None
     client = msg.dst if msg.is_response else msg.src
+    if msg.qname is None:
+        # Question annoncee mais illisible : le snaplen a coupe le nom (c'est
+        # le cas de tout nom de plus de 34 caracteres avec le snaplen par
+        # defaut de capture.sh). L'en-tete DNS (identifiant de transaction,
+        # code de reponse) et l'en-tete UDP (ports) survivent, eux, a toutes
+        # les troncatures : la question et sa reponse s'apparient donc par
+        # (client, port du client, identifiant), sans le nom. Avant, ces
+        # messages n'allaient nulle part, l'etage UDP jugeait l'echange a
+        # leur place et un SERVFAIL sortait « echange UDP sans erreur »,
+        # code retour 0 (revue du 03/12/2026).
+        if not msg.qdcount:
+            return None                   # reponse sans question (RFC 8906)
+        port = msg.dport if msg.is_response else msg.sport
+        return (client, _NOM_COUPE, port, msg.txid)
     return (client, msg.qname.lower(), msg.qtype)
 
 
@@ -412,7 +458,10 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
                          or m.ts - c.t_last_attempt >= CONCURRENT_GAP_S)),
                    None)
         if res is None:
-            res = DnsResolution(client=k[0], qname=m.qname or "", qtype=m.qtype)
+            res = DnsResolution(client=k[0],
+                                qname=m.qname or m.qname_partial or "...",
+                                qtype=m.qtype,
+                                qname_truncated=m.qname is None)
             ouvertes.setdefault(k, []).append(res)
             resolutions.append(res)
         res.attempts.append(m)
@@ -488,6 +537,9 @@ class DnsSignals:
     answers_readable: bool = False
     answers_count: int = 0
     answers_str: str = ""
+    # Le nom affiche est un debut de nom (snaplen) : `qname` finit par « ... »
+    # et `qtype` vaut « ? ».
+    qname_truncated: bool = False
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -512,7 +564,8 @@ def compute_dns_signals(res: DnsResolution,
         rep is not None and rep.capture_truncated)
     return DnsSignals(
         qname=res.qname,
-        qtype=qtype_name(res.qtype),
+        qtype=qtype_name(res.qtype) or ("?" if res.qname_truncated else ""),
+        qname_truncated=res.qname_truncated,
         client=res.client,
         # Celui qui a REPONDU, pas le premier interroge. Toutes les regles se
         # servent de ce champ pour DESIGNER un responsable (« {resolver}

@@ -18,6 +18,7 @@ Choix assumes v1 :
 from __future__ import annotations
 
 import struct
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Iterator, Optional
@@ -59,6 +60,15 @@ LINKTYPE_LINUX_SLL = 113
 LINKTYPE_LINUX_SLL2 = 276
 
 
+# En dessous de ce delta, deux paquets identiques sont un doublon de capture
+# (le sniffer a vu la meme trame deux fois, classique avec 'tcpdump -i any'
+# sur un bridge), PAS une retransmission ni une reemission. Les confondre
+# fabriquerait de fausses pertes reseau — le pire faux positif possible ici.
+# La constante vit ICI parce que les trois etages s'en servent : TCP
+# (flows.py), et UDP et DNS des la lecture (read_capture).
+DUP_CAPTURE_WINDOW_S = 0.0001
+
+
 @dataclass
 class TcpPkt:
     """Vue plate d'un segment TCP : uniquement des faits bruts du fil."""
@@ -75,6 +85,11 @@ class TcpPkt:
     payload_len: int
     ip_id: int                    # utile pour reperer les doublons de capture
     ws_opt: Optional[int] = None  # option window-scale si presente (SYN/SYNACK)
+    # Empreinte des options TCP brutes. Elle ne sert qu'a une chose : dire si
+    # deux segments sont IDENTIQUES octet pour octet (doublon de capture) ou
+    # seulement semblables. Trois ACK dupliques reels ont meme seq, meme ack,
+    # meme fenetre et meme longueur, mais des blocs SACK differents.
+    opts_crc: int = 0
     # Octets applicatifs, conserves UNIQUEMENT pour le port 53. Les garder
     # partout multiplierait par mille l'empreinte memoire d'une grosse capture
     # (un million de segments a 1400 octets), pour un outil qui ne lit
@@ -236,6 +251,8 @@ class ParseStats:
     # Datagrammes UDP/53 dont il ne reste meme pas les douze octets d'en-tete :
     # comptes a part pour ne pas les faire passer pour du DNS analyse.
     dns_unreadable: int = 0
+    # Datagrammes UDP ecartes comme doublons de capture (voir read_capture).
+    udp_dup_capture: int = 0
     linktype: int = -1
     unsupported_linktype: bool = False
     # Le pcapng declare plusieurs interfaces de linktypes differents : les
@@ -447,6 +464,8 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
     with open(path, "rb") as f:
         reader = _open_reader(f, lang)
         st.linktype = getattr(reader, "datalink", lambda: -1)()
+        # Dernier datagramme UDP vu par quadruplet : (instant, empreinte).
+        dernier_udp: dict = {}
 
         for ts, buf in reader:
             st.total += 1
@@ -507,6 +526,7 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                     win=tcp.win,
                     payload_len=payload_len,
                     ip_id=getattr(ip, "id", 0),
+                    opts_crc=zlib.crc32(bytes(tcp.opts)) if tcp.opts else 0,
                     ws_opt=_parse_ws_option(tcp) if (tcp.flags & dpkt.tcp.TH_SYN) else None,
                     payload=(bytes(tcp.data)[:MAX_TCP_PAYLOAD_KEPT]
                              if (tcp.sport == 53 or tcp.dport == 53)
@@ -578,6 +598,26 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                     # dispo negatif, le bornage etait saute, et l'ulen menteur
                     # repassait entier - le trou etait dans le garde-fou.
                     charge_len = min(charge_len, max(dispo, 0))
+                # Doublon de capture. TCP avait son filtre (flows.py), UDP et
+                # DNS n'en avaient aucun : sur un hote a pont (Docker, KVM),
+                # 'tcpdump -i any' voit chaque datagramme deux fois a quelques
+                # dizaines de microsecondes, et la copie de la question DNS
+                # etait comptee comme une REEMISSION - une resolution saine
+                # sortait « reponse apres reemission », RESEAU (revue du
+                # 03/12/2026). Un doublon est identique octet pour octet :
+                # meme quadruplet, meme identifiant IP (absent en IPv6, ou
+                # seule la charge decide), memes octets captures, meme
+                # longueur annoncee. Une vraie reemission arrive bien apres
+                # la fenetre et porte un nouvel identifiant IP.
+                cle_dup = (bytes(ip.src), bytes(ip.dst), data.sport, data.dport)
+                empreinte = (getattr(ip, "id", None), charge_len,
+                             zlib.crc32(bytes(data.data or b"")))
+                vu = dernier_udp.get(cle_dup)
+                if (vu is not None and vu[1] == empreinte
+                        and abs(float(ts) - vu[0]) < DUP_CAPTURE_WINDOW_S):
+                    st.udp_dup_capture += 1
+                    continue
+                dernier_udp[cle_dup] = (float(ts), empreinte)
                 cap.udp_packets.append(UdpPkt(
                     ts=float(ts), src=_ip_str(ip.src), dst=_ip_str(ip.dst),
                     sport=data.sport, dport=data.dport,
