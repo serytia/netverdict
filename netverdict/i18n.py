@@ -90,6 +90,19 @@ def t(key: str, lang: str = DEFAULT_LANG, **kwargs) -> str:
 
 STRINGS: dict[str, dict[str, str]] = {
 
+    "rtt.leg": {
+        "fr": " entre le point de capture et {host}",
+        "en": " between the capture point and {host}",
+    },
+    "rtt.carried.one": {
+        "fr": " (1 mesure exclue pour ACK avec donnees ou FIN dans ce flux)",
+        "en": " (1 sample excluded for an ACK carrying data or FIN in this flow)",
+    },
+    "rtt.carried": {
+        "fr": " ({n} mesures exclues pour ACK avec donnees ou FIN dans ce flux)",
+        "en": " ({n} samples excluded for ACKs carrying data or FIN in this flow)",
+    },
+
     # ------------------------------------------------------------- report.py
     "report.header": {
         "fr": "{total} paquets lus — {tcp} TCP, {udp} UDP, {icmp} ICMP, "

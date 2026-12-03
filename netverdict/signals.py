@@ -11,8 +11,8 @@ les noms sont stables et courts.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
+from typing import NamedTuple, Optional
 
 from .flows import Flow
 
@@ -33,12 +33,13 @@ def seq_add(a: int, n: int) -> int:
     return (a + n) & (_MOD - 1)
 
 
-def _pctl(samples: list[float], q: float) -> Optional[float]:
-    if not samples:
-        return None
-    s = sorted(samples)
+def _pctl_trie(s: list[float], q: float) -> float:
     idx = min(len(s) - 1, max(0, round(q * (len(s) - 1))))
     return s[idx]
+
+
+def _pctl(samples: list[float], q: float) -> Optional[float]:
+    return _pctl_trie(sorted(samples), q) if samples else None
 
 
 # Keepalive TCP : segment de 0 ou 1 octet emis a snd_nxt-1. Periodique par
@@ -161,22 +162,14 @@ class FlowSignals:
     # le mauvais cote du reseau.
     retrans_deja_acquittees: int = 0
 
-    # Latence
+    # Latence sur la seule jambe retenue (point de capture <-> client ou serveur).
     rtt_ms_min: Optional[float] = None
     rtt_ms_p50: Optional[float] = None
     rtt_ms_p95: Optional[float] = None
-    # Nombre d'echantillons de RTT. La preuve annoncait « sur {pkts_total}
-    # paquets » : un flux de 25 paquets peut ne porter que 4 mesures, et c'est
-    # le cas de tous les flux du lab. Le nombre de mesures est ce qui dit ce
-    # que vaut le percentile affiche.
+    # Nombre de mesures de cette jambe dans ce flux.
     rtt_samples: int = 0
-    # VRAI quand toutes les mesures au-dessus de 20 ms sont portees par des ACK
-    # PURS — un acquittement qui ne transporte aucun octet. C'est la signature
-    # du delayed ACK : le recepteur n'avait rien a repondre, sa pile a arme un
-    # timer (40 ms sous Linux, jusqu'a 200 ms sous Windows) et le chemin n'y est
-    # pour rien. Une gigue reelle, elle, retarde AUSSI les segments de donnees —
-    # verifie flux par flux sur jitter.pcap (netem, vrai kernel), ou chaque flux
-    # degrade a au moins une mesure haute portee par des donnees.
+    # Toutes les mesures hautes proviennent d'ACK purs de donnees. Un temps
+    # haut mesure a l'ouverture ne peut pas venir du timer de delayed ACK.
     # Sans ce champ, un simple abonnement (MQTT, tail de logs, flux de
     # cotations) sur un LAN a 0,4 ms sortait « Latence instable : gigue forte
     # (congestion probable) », RESEAU — et la meme ligne s'imprimait sous le
@@ -220,7 +213,7 @@ class FlowSignals:
     # delayed ACK (~40-200 ms) : sur un flux applicatif lent, une poignee
     # d'echantillons suffisait a faire conclure « latence instable » et a rendre
     # un verdict RESEAU sur un probleme purement applicatif. La mediane resiste
-    # a ces valeurs isolees — le README declare deja min et p50 fiables.
+    # a ces valeurs isolees.
     rtt_ratio_p50_min: Optional[float] = None
 
     # FORME DE LA QUEUE : p95 rapporte a la MEDIANE, et non au minimum. Repond a
@@ -228,7 +221,7 @@ class FlowSignals:
     # repondent « la latence s'ecarte-t-elle du meilleur cas ? » — question a
     # laquelle un LAN repond toujours oui (minimum sub-milliseconde).
     # Distingue un WAN stable a 80 ms (p95/p50 ~ 1) d'un lien qui pique
-    # (p95/p50 de 400 mesure sur un flux netem du lab). Sans lui, aucune regle
+    # (par exemple un p95 de 400 ms pour une mediane de 15 ms). Sans lui, aucune regle
     # ne pouvait separer les deux, et un flux a p50 15 ms / p95 400 ms sortait
     # « transport sain » (mesure du 25/07/2026).
     rtt_ratio_p95_p50: Optional[float] = None
@@ -323,6 +316,9 @@ class FlowSignals:
     # Divers
     dup_capture_skipped: int = 0
 
+    rtt_leg: str = ""                # "client", "server" ou aucune mesure
+    rtt_samples_carried: int = 0      # mesures ecartees dans ce flux, deux sens
+
     def as_dict(self) -> dict:
         from dataclasses import asdict
         return asdict(self)
@@ -343,6 +339,84 @@ def _add_zw(sig: "FlowSignals", from_client: bool, dur_ms: float) -> None:
         sig.zw_max_ms_from_server = max(sig.zw_max_ms_from_server, dur_ms)
 
 
+class _MesureRtt(NamedTuple):
+    ms: float
+    ack_pur_de_donnees: bool
+    segment_isole: bool
+    fenetre_effondree: bool
+
+
+@dataclass
+class _StatsRtt:
+    nombre: int
+    minimum: float
+    p50: float
+    p95: float
+    ratio_p50_min: Optional[float]
+    ratio_p95_min: Optional[float]
+    ratio_p95_p50: float
+    haut_max: Optional[float]
+    hauts_purs: bool
+    hauts_isoles: bool
+    hauts_fenetre_effondree: bool
+
+    @classmethod
+    def calculer(cls, mesures: list[_MesureRtt]) -> Optional[_StatsRtt]:
+        if not mesures:
+            return None
+        delais = sorted(m.ms for m in mesures)
+        minimum = delais[0]
+        p50, p95 = _pctl_trie(delais, 0.50), _pctl_trie(delais, 0.95)
+        base = max(_RATIO_PLANCHER_MS, minimum)
+        # Une mesure est HAUTE quand elle atteint 20 ms ET le double du
+        # plancher de SA jambe. Tant que ce plancher reste sous 10 ms (LAN,
+        # lab), rien ne change : le seuil de 20 ms decide seul. Sur une jambe
+        # distante, le plancher lui-meme valait « haute » : a 30 ms de trajet,
+        # la poignee de main entrait dans le plateau sans etre un ACK pur de
+        # donnees, ce qui defaisait la garde des ACK differes. Un poste Windows
+        # distant (30 ms, ACK differes de 200 ms) sortait « gigue forte »,
+        # RESEAU, sur un lien parfaitement stable.
+        hauts = [m for m in mesures
+                 if m.ms >= _LATENCE_HAUTE_MS and m.ms >= 2 * minimum]
+        return cls(
+            nombre=len(mesures), minimum=minimum, p50=p50, p95=p95,
+            ratio_p50_min=p50 / base if minimum > 0 else None,
+            ratio_p95_min=p95 / base if minimum > 0 else None,
+            ratio_p95_p50=p95 / max(_RATIO_PLANCHER_MS, p50),
+            haut_max=delais[-1] if hauts else None,
+            hauts_purs=bool(hauts) and all(m.ack_pur_de_donnees for m in hauts),
+            hauts_isoles=bool(hauts) and all(m.segment_isole for m in hauts),
+            hauts_fenetre_effondree=bool(hauts) and all(m.fenetre_effondree for m in hauts),
+        )
+
+    def publier(self, s: FlowSignals) -> None:
+        s.rtt_samples = self.nombre
+        s.rtt_ms_min = self.minimum
+        s.rtt_ms_p50 = self.p50
+        s.rtt_ms_p95 = self.p95
+        s.rtt_ratio_p50_min = self.ratio_p50_min
+        s.rtt_ratio_p95_min = self.ratio_p95_min
+        s.rtt_ratio_p95_p50 = self.ratio_p95_p50
+        s.rtt_haut_max_ms = self.haut_max
+        s.rtt_haut_porte_par_ack_purs = self.hauts_purs
+        s.rtt_haut_sur_segment_isole = self.hauts_isoles
+        s.rtt_haut_sous_fenetre_saturee = self.hauts_fenetre_effondree
+
+
+def _jambe_retenue(serveur: Optional[_StatsRtt],
+                   client: Optional[_StatsRtt]) -> tuple[str, Optional[_StatsRtt]]:
+    if serveur is None:
+        return ("client" if client is not None else "", client)
+    if client is None:
+        return "server", serveur
+    if (client.ratio_p50_min is not None and serveur.ratio_p50_min is not None
+            and client.ratio_p50_min != serveur.ratio_p50_min):
+        preferer_client = client.ratio_p50_min > serveur.ratio_p50_min
+    else:
+        preferer_client = client.nombre > serveur.nombre
+    return ("client", client) if preferer_client else ("server", serveur)
+
+
 def compute_signals(fl: Flow) -> FlowSignals:
     sig = FlowSignals(client=fl.client, server=fl.server,
                       cport=fl.cport, sport=fl.sport,
@@ -358,16 +432,8 @@ def compute_signals(fl: Flow) -> FlowSignals:
     first = pkts[0].pkt
     sig.started_midstream = not (first.syn)
 
-    rtt_vals: list[float] = []
-    # Trois listes de meme longueur que rtt_vals, decrivant l'ACQUITTEMENT qui a
-    # produit chaque mesure : etait-il un ACK PUR (aucun octet transporte),
-    # couvrait-il un segment SEUL en vol, et le cote qui l'a emis annoncait-il
-    # une fenetre effondree ? Voir les champs rtt_haut_* de FlowSignals : ce
-    # sont ces trois faits, et non le seul « ACK pur », qui disent si le plateau
-    # de latence a une explication autre que le chemin.
-    rtt_ack_pur: list[bool] = []
-    rtt_segment_isole: list[bool] = []
-    rtt_fenetre_effondree: list[bool] = []
+    rtt_client: list[_MesureRtt] = []
+    rtt_serveur: list[_MesureRtt] = []
     ttfb_samples: list[float] = []
     # Bornes (debut, fin) de chaque attente requete -> reponse, dans le meme
     # ordre que ttfb_samples : c'est la POSITION de l'attente, celle qu'aucun
@@ -380,7 +446,12 @@ def compute_signals(fl: Flow) -> FlowSignals:
     # champ brut n'est comparable qu'a lui-meme (voir
     # _FENETRE_EFFONDREE_FRACTION).
     win_max_c2s = win_max_s2c = 0
+    nb_synack = 0
     for op in pkts:
+        # Un SYN/ACK retransmis, meme apres la confirmation du client, rend
+        # la datation de cette confirmation ambigue.
+        if not op.from_client and op.pkt.syn and op.pkt.ack_flag:
+            nb_synack += 1
         if op.pkt.rst or op.pkt.syn:
             continue
         if op.from_client:
@@ -407,7 +478,9 @@ def compute_signals(fl: Flow) -> FlowSignals:
 
     # Etat handshake
     syn_times: list[float] = []
-    synack_times: list[float] = []
+    seq_client_apres_syn: Optional[int] = None
+    synack_a_confirmer = None
+    ouverture_deja_portee = False
 
     # Etat retrans/rtt par sens. La detection de retransmission suit la
     # FENETRE (max_seq_end), pas l'identite (seq,len) des segments : avec
@@ -480,25 +553,34 @@ def compute_signals(fl: Flow) -> FlowSignals:
         # ---- Handshake -------------------------------------------------------
         if p.syn and not p.ack_flag and op.from_client:
             syn_times.append(p.ts)
+            seq_client_apres_syn = seq_add(p.seq, 1)
         if p.syn and p.ack_flag and not op.from_client:
-            synack_times.append(p.ts)
+            if (nb_synack == 1 and not (p.rst or p.fin)
+                    and (seq_client_apres_syn is None or p.ack == seq_client_apres_syn)):
+                synack_a_confirmer = p
             sig.synack_seen = True
             established_seen = True
             # RTT du handshake : dernier SYN emis avant ce SYN/ACK.
             prev_syns = [t for t in syn_times if t <= p.ts]
             if prev_syns and sig.handshake_rtt_ms is None:
                 sig.handshake_rtt_ms = (p.ts - prev_syns[-1]) * 1000.0
-                rtt_vals.append(sig.handshake_rtt_ms)
-                # Un SYN/ACK n'est pas un ACK pur : aucun timer de delayed ACK
-                # ne le retarde, c'est une mesure franche du chemin. Le SYN
-                # etait bien seul en vol ; la fenetre annoncee dans un SYN/ACK
-                # n'est pas comparable aux suivantes (l'echelle ne s'applique
-                # pas encore), on ne la declare donc jamais effondree. Les
-                # quatre listes avancent ENSEMBLE — un zip() tronque a la plus
-                # courte perdrait silencieusement la derniere mesure.
-                rtt_ack_pur.append(False)
-                rtt_segment_isole.append(True)
-                rtt_fenetre_effondree.append(False)
+                if p.payload_len or p.fin:
+                    sig.rtt_samples_carried += 1
+                elif not p.rst:
+                    rtt_serveur.append(_MesureRtt(sig.handshake_rtt_ms, False, True, False))
+        elif (op.from_client and synack_a_confirmer is not None
+              and p.ack_flag and not (p.syn or p.rst)
+              and p.seq == synack_a_confirmer.ack
+              and p.ack == seq_add(synack_a_confirmer.seq, 1)):
+            # Les deux numeros identifient l'ACK d'ouverture, meme quand la
+            # premiere donnee du client le devance dans la capture.
+            if p.payload_len == 0 and not p.fin:
+                ms = (p.ts - synack_a_confirmer.ts) * 1000.0
+                rtt_client.append(_MesureRtt(ms, False, True, False))
+                synack_a_confirmer = None
+            elif not ouverture_deja_portee:
+                sig.rtt_samples_carried += 1
+                ouverture_deja_portee = True
         # « RST en reponse au SYN » ne se lit QUE sur une connexion dont rien
         # ne prouve qu'elle a vecu. Sans le garde `established_seen`, un RST
         # tombant 31 s apres le SYN sur une session dont le serveur avait
@@ -655,11 +737,14 @@ def compute_signals(fl: Flow) -> FlowSignals:
             fenetre_effondree = (win_max_me > 0
                                  and p.win * _FENETRE_EFFONDREE_FRACTION
                                  <= win_max_me)
+            jambe = rtt_client if op.from_client else rtt_serveur
             for se in covered:
-                rtt_vals.append((p.ts - other.pending.pop(se)) * 1000.0)
-                rtt_ack_pur.append(ack_pur)
-                rtt_segment_isole.append(segment_isole)
-                rtt_fenetre_effondree.append(fenetre_effondree)
+                depart = other.pending.pop(se)
+                if ack_pur:
+                    jambe.append(_MesureRtt((p.ts - depart) * 1000.0, True,
+                                            segment_isole, fenetre_effondree))
+                else:
+                    sig.rtt_samples_carried += 1
 
             # Etablissement prouve sans SYN/ACK : le serveur acquitte des
             # OCTETS APPLICATIFS du client. Compare au premier seq_end de
@@ -763,51 +848,10 @@ def compute_signals(fl: Flow) -> FlowSignals:
     sig.perte_evenement_unique = (sig.retrans_events == 1
                                   and sig.retrans_total >= 2)
 
-    sig.rtt_samples = len(rtt_vals)
-    sig.rtt_ms_min = min(rtt_vals) if rtt_vals else None
-    sig.rtt_ms_p50 = _pctl(rtt_vals, 0.50)
-    # p95 pollue par les delayed ACK (~40-200 ms ajoutes sur les ACK differes) :
-    # c'est connu et assume. La mediane, elle, ne l'est que sur un flux ou les
-    # ACK purs sont MAJORITAIRES — d'ou rtt_haut_porte_par_ack_purs ci-dessous,
-    # qui mesure le cas au lieu de le supposer absent.
-    sig.rtt_ms_p95 = _pctl(rtt_vals, 0.95)
-    # Les rapports se lisent contre un plancher de 1 ms (_RATIO_PLANCHER_MS) :
-    # sous la milliseconde, un rapport n'a aucun sens et fabriquerait des
-    # multiplicateurs a cinq chiffres. Cela n'enleve rien aux vrais ecarts —
-    # 44 ms contre 1 ms sortent toujours a x44.
-    if sig.rtt_ms_min and sig.rtt_ms_p95 and sig.rtt_ms_min > 0:
-        sig.rtt_ratio_p95_min = sig.rtt_ms_p95 / max(_RATIO_PLANCHER_MS,
-                                                     sig.rtt_ms_min)
-    # Meme dispersion, mesuree sur la mediane : insensible aux delayed ACK
-    # isoles, c'est celle sur laquelle une regle peut juger sans risquer un faux
-    # verdict RESEAU (voir le champ dans FlowSignals).
-    if sig.rtt_ms_min and sig.rtt_ms_p50 and sig.rtt_ms_min > 0:
-        sig.rtt_ratio_p50_min = sig.rtt_ms_p50 / max(_RATIO_PLANCHER_MS,
-                                                     sig.rtt_ms_min)
-    # Les mesures qui font basculer un verdict de latence sont-elles TOUTES
-    # portees par des ACK purs ? Alors la capture ne distingue plus la gigue du
-    # chemin du timer d'acquittement du recepteur.
-    # ... et, quand c'est le cas, les DEUX autres faits sans lesquels « ACK
-    # pur » ne veut rien dire : la grandeur de ces mesures, et ce qui permet de
-    # dire qu'un ACK pur est un ACK DIFFERE plutot qu'un ACK qui ne pouvait rien
-    # transporter. Les regles combinent les trois ; aucune ne juge sur le
-    # premier seul.
-    hauts = [(v, pur, iso, eff)
-             for v, pur, iso, eff in zip(rtt_vals, rtt_ack_pur,
-                                         rtt_segment_isole,
-                                         rtt_fenetre_effondree)
-             if v >= _LATENCE_HAUTE_MS]
-    sig.rtt_haut_porte_par_ack_purs = bool(hauts) and all(h[1] for h in hauts)
-    sig.rtt_haut_max_ms = max((h[0] for h in hauts), default=None)
-    sig.rtt_haut_sur_segment_isole = bool(hauts) and all(h[2] for h in hauts)
-    sig.rtt_haut_sous_fenetre_saturee = bool(hauts) and all(h[3] for h in hauts)
-    # Forme de la queue. Plancher de 1 ms au denominateur, meme raison que pour
-    # ttfb_over_ack_ratio : une mediane de 0,01 ms sur un LAN fabriquerait un
-    # rapport de plusieurs milliers a partir d'une queue de 0,03 ms. Sous la
-    # milliseconde, la queue se juge contre 1 ms — cela n'enleve rien aux vrais
-    # pics (52 ms sortent a x52) et supprime la fausse precision.
-    if sig.rtt_ms_p95 is not None and sig.rtt_ms_p50 is not None:
-        sig.rtt_ratio_p95_p50 = sig.rtt_ms_p95 / max(1.0, sig.rtt_ms_p50)
+    sig.rtt_leg, stats = _jambe_retenue(_StatsRtt.calculer(rtt_serveur),
+                                         _StatsRtt.calculer(rtt_client))
+    if stats is not None:
+        stats.publier(sig)
 
     sig.exchanges = len(ttfb_samples)
     sig.ttfb_ms_p50 = _pctl(ttfb_samples, 0.50)

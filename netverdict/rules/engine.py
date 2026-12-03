@@ -33,7 +33,7 @@ from typing import Any, Optional
 import yaml
 
 from ..dns import DnsSignals
-from ..i18n import DEFAULT_LANG, LANGS
+from ..i18n import DEFAULT_LANG, LANGS, t
 from ..signals import FlowSignals
 from ..udp import UdpSignals
 
@@ -465,6 +465,16 @@ def evaluate(all_signals: list[FlowSignals], rules: list[Rule],
     out: list[FlowVerdict] = []
     for s in all_signals:
         sig_dict = s.as_dict()
+        # Contexte de la preuve seulement. Les signaux JSON restent independants
+        # de la langue, et le nombre de mesures exclues est propre a ce flux.
+        contexte = ""
+        if s.rtt_leg:
+            hote = s.server if s.rtt_leg == "server" else s.client
+            contexte = t("rtt.leg", lang, host=hote)
+            if s.rtt_samples_carried:
+                cle = "rtt.carried.one" if s.rtt_samples_carried == 1 else "rtt.carried"
+                contexte += t(cle, lang, n=s.rtt_samples_carried)
+        sig_dict["rtt_context"] = contexte
         matches = _matches_for(sig_dict, rules, lang)
         if not matches and _has_unexplained_anomaly(s):
             ev = [_FMT.vformat(t, (), sig_dict)

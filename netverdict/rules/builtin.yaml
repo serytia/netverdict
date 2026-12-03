@@ -624,16 +624,8 @@ rules:
         # quelques ACK differes suffisaient a rendre un verdict RESEAU sur un
         # probleme purement applicatif (revue du 25/07/2026).
         #
-        # MESURE sur les pcaps du lab, qui a corrige deux idees fausses :
-        #   jitter (netem reel) : p50 28-96 ms, ratio 361-1169, ZERO perte
-        #   clean               : p50 0.0-0.9 ms, ratio jusqu'a 62 (!)
-        #   slow_app            : p50 0.0 ms,    ratio 3.9-8.1
-        # 1) Le RATIO SEUL ne discrimine rien : sur un LAN le minimum est
-        #    sub-milliseconde, donc n'importe quel rapport explose — 'clean'
-        #    atteint 62. C'est la valeur ABSOLUE de la mediane qui separe.
-        # 2) Une gigue reelle ne laisse AUCUNE trace de perte : exiger une
-        #    corroboration par retransmission ou dup-ACK faisait rater le
-        #    scenario netem du lab. Idee abandonnee, mesure en main.
+        # Le minimum et la mediane doivent venir du meme trajet. Une gigue
+        # ne suppose ni retransmission ni perte dans la capture.
         - "rtt_ms_min > 0"
         - "rtt_ms_p50 >= 20"
         - "rtt_ratio_p50_min >= 4"
@@ -661,8 +653,7 @@ rules:
       # plateau explique et queue plate, plateau inexplique — et un alias YAML
       # rend impossible qu'elles divergent au prochain reglage de seuil.
       #
-      # La gigue reelle ne s'y arme JAMAIS : elle retarde aussi les segments de
-      # donnees. Verifie flux par flux sur jitter.pcap (netem, vrai kernel).
+      # Dans jitter.pcap, les poignees de main elles-memes sont retardees.
       - &plateau_delayed_ack
         all:
           # 1. Rien d'autre qu'un acquittement ne porte les mesures hautes.
@@ -687,9 +678,8 @@ rules:
           # (fenetre serveur 8688 -> 1448 -> 0), ou le verdict juste est HOTE.
           - "rtt_haut_sous_fenetre_saturee == true"
     evidence:
-      # « sur {pkts_total} paquets » laissait croire que le percentile reposait
-      # sur autant de mesures : les flux du lab font 25 paquets pour 4 mesures.
-      - "RTT min {rtt_ms_min:.1f} ms mais p95 {rtt_ms_p95:.1f} ms (x{rtt_ratio_p95_min:.0f}) sur {rtt_samples} mesures de RTT"
+      # La mediane et son rapport au minimum sont les faits qui declenchent la regle.
+      - "RTT min {rtt_ms_min:.1f} ms, mediane {rtt_ms_p50:.1f} ms (x{rtt_ratio_p50_min:.1f}), p95 {rtt_ms_p95:.1f} ms sur {rtt_samples} mesures de RTT{rtt_context}"
     remediation: |
       Le chemin existe et fonctionne, mais sa latence explose par moments :
       files d'attente qui se remplissent (congestion, bufferbloat), lien
@@ -697,7 +687,7 @@ rules:
       Croiser l'horaire des pics avec les graphes d'utilisation des liens.
     title_en: "Unstable latency: heavy jitter (congestion likely)"
     evidence_en:
-      - "RTT min {rtt_ms_min:.1f} ms but p95 {rtt_ms_p95:.1f} ms (x{rtt_ratio_p95_min:.0f}) over {rtt_samples} RTT measurements"
+      - "RTT min {rtt_ms_min:.1f} ms, median {rtt_ms_p50:.1f} ms (x{rtt_ratio_p50_min:.1f}), p95 {rtt_ms_p95:.1f} ms over {rtt_samples} RTT measurements{rtt_context}"
     remediation_en: |
       The path exists and works, but its latency spikes at times: queues
       filling up (congestion, bufferbloat), a shared link saturated by other
@@ -990,7 +980,7 @@ rules:
         # 60 ms sur une mediane de 15 ms est une vraie queue.
         - "rtt_ratio_p95_p50 >= 2"
     evidence:
-      - "RTT median {rtt_ms_p50:.1f} ms mais p95 {rtt_ms_p95:.1f} ms (x{rtt_ratio_p95_p50:.0f}) sur {rtt_samples} mesures : la latence pique sans que la capture puisse dire pourquoi"
+      - "RTT median {rtt_ms_p50:.1f} ms mais p95 {rtt_ms_p95:.1f} ms (x{rtt_ratio_p95_p50:.0f}) sur {rtt_samples} mesures{rtt_context} : la latence pique sans que la capture puisse dire pourquoi"
     remediation: |
       DEUX CAUSES produisent exactement cette signature et cette capture ne
       permet PAS de les separer — d'ou le verdict ambigu plutot qu'un
@@ -1011,7 +1001,7 @@ rules:
       Ne PAS ouvrir de ticket operateur sur ce seul element.
     title_en: "Latency spikes the capture cannot attribute"
     evidence_en:
-      - "Median RTT {rtt_ms_p50:.1f} ms but p95 {rtt_ms_p95:.1f} ms (x{rtt_ratio_p95_p50:.0f}) over {rtt_samples} measurements: latency spikes without the capture being able to say why"
+      - "Median RTT {rtt_ms_p50:.1f} ms but p95 {rtt_ms_p95:.1f} ms (x{rtt_ratio_p95_p50:.0f}) over {rtt_samples} measurements{rtt_context}: latency spikes without the capture being able to say why"
     remediation_en: |
       TWO CAUSES produce exactly this signature and this capture CANNOT
       separate them — hence an ambiguous verdict rather than a network
