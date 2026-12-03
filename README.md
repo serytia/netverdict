@@ -126,6 +126,7 @@ netverdict compare upstream.pcap downstream.pcap
 #   question without guessing. The two machines' clocks do not need to be
 #   synchronized: the offset is estimated, and the tool stays silent about
 #   latency rather than inventing one when it cannot estimate it.
+#   EXPERIMENTAL: see "Known limits" before trusting a NETWORK verdict from it.
 
 # WHO owned the socket? The answer EVEN IF the process is already dead.
 netverdict analyze capture.pcap --audit /var/log/audit/audit.log   # Linux
@@ -272,11 +273,25 @@ the tool you imagine; real execution describes the one that exists.
   TCP/853 and looks like any other connection. If a host resolves over DoH,
   netverdict sees the TCP flow to the resolver and nothing about the names.
 - DNS answers are the first casualty of a tight snaplen: `tcpdump -s 96`
-  leaves 54 bytes of payload, enough for the header and the question, rarely
-  enough for the answer records. Latency, retries and response codes stay
-  accurate (they live in the first 12 bytes); the resolved addresses do not,
-  so flows cannot be named. The report says so instead of guessing — capture
-  with `capture.sh -s 256` if you want the names.
+  leaves 54 bytes of payload, enough for the header and a short question,
+  rarely enough for the answer records. Latency, retries and response codes
+  stay accurate (they live in the first 12 bytes); the resolved addresses do
+  not, so flows cannot be named. A name longer than about 35 characters is
+  cut as well: query and answer are then matched by their transaction ID,
+  and the verdict shows the beginning of the name followed by `...`. The
+  report says so instead of guessing: capture with `capture.sh -s 256` if
+  you want the names.
+- `compare` is experimental: it matches segments by exact sequence number
+  and length. Between two real hosts, segmentation offload (TSO, GSO, GRO)
+  can cut the same bytes differently at each capture point, and `compare`
+  then reports a loss that did not happen. Disable offload on the capture
+  interfaces, or treat a NETWORK verdict from `compare` as a lead to confirm.
+- Capture duplicates (the same frame seen twice by `tcpdump -i any` on a
+  bridged host) are dropped when two packets are identical in everything
+  that was read and less than 100 µs apart. Over IPv6, which has no IP
+  identification field, duplicate ACKs without SACK blocks sent within
+  100 µs are indistinguishable from such a duplicate and are dropped too:
+  the loss they report can then go unseen.
 - RTT p95 polluted by delayed ACKs (~40-200 ms): min and p50 are reliable.
   No rule therefore returns a NETWORK verdict on p95 alone. A high p95 is not
   ignored either: a healthy median with a significant tail produces an
