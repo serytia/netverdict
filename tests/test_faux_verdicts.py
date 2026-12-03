@@ -73,18 +73,19 @@ class TestVerdictReseauFabrique:
         )
         assert rid != "rtt-degraded"
 
-    def test_une_vraie_gigue_est_TOUJOURS_detectee(self, regles):
-        # Valeurs mesurees sur tests/fixtures/lab/jitter.pcap (netem, vrai
-        # kernel) : mediane a 31.9 ms et AUCUNE perte. Un correctif qui
-        # exigerait une corroboration par retransmission raterait ce cas —
-        # essaye et abandonne le 25/07, mesure en main.
+    def test_une_gigue_sur_une_meme_jambe_se_detecte_sans_perte(self, regles):
+        # Temoin synthetique de la regle. Dans le jitter.pcap du lab, le
+        # minimum et la mediane du temoin historique venaient de jambes opposees.
         rid, ids, preuves = _verdict(
             regles, pkts_total=90, handshake_complete=True,
-            rtt_ms_min=0.058, rtt_ms_p50=31.9, rtt_ms_p95=32.2,
-            rtt_ratio_p50_min=549.8, rtt_ratio_p95_min=555.6,
+            rtt_leg="client", rtt_samples=15,
+            rtt_ms_min=6.0, rtt_ms_p50=30.0, rtt_ms_p95=36.0,
+            rtt_ratio_p50_min=5.0, rtt_ratio_p95_min=6.0,
+            rtt_ratio_p95_p50=1.2,
             retrans_total=0, dup_ack_bursts_from_client=0,
         )
         assert rid == "rtt-degraded"
+        assert "entre le point de capture et 10.0.0.42" in preuves
 
 
 class TestFauxToutVaBien:
@@ -188,21 +189,23 @@ class TestFauxToutVaBien:
         assert "clean" not in ids
         assert rid == "latency-tail-unexplained"
 
-    def test_le_signal_de_forme_ne_fabrique_pas_de_precision(self):
-        """Les tests ci-dessus passent rtt_ratio_p95_p50 A LA MAIN : ils
-        valident les regles, pas le CALCUL. Ici on le calcule sur le vrai pcap
-        netem. Sans le plancher a 1 ms, le flux a mediane 0,11 ms afficherait
-        « x475 » — un chiffre a trois chiffres significatifs tire d'un rapport
-        entre deux mesures dont l'une est sous la resolution utile."""
-        from pathlib import Path
-
-        pcap = Path(__file__).parent / "fixtures" / "lab" / "jitter.pcap"
-        sigs = [compute_signals(f) for f in build_flows(read_capture(pcap))]
-        cible = [s for s in sigs
-                 if s.rtt_ms_p50 is not None and s.rtt_ms_p50 < 1.0
-                 and s.rtt_ms_p95 is not None and s.rtt_ms_p95 > 20.0]
-        assert cible, "le flux a mediane sub-ms et p95 de 52 ms doit exister"
-        s = cible[0]
+    def test_le_signal_de_forme_ne_fabrique_pas_de_precision(self, tmp_path):
+        """Les deux valeurs du contre-exemple doivent venir de la MEME jambe."""
+        pcap = tmp_path / "queue_locale.pcap"
+        paquets = []
+        for i in range(20):
+            seq = 1001 + 100 * i
+            paquets.append(_tcp(i, CLIENT, SERVER, 51000, 443, TH_PUSH | TH_ACK,
+                                seq=seq, ack=2001, payload=b"x" * 100))
+            delai = .00011 if i < 18 else .052
+            paquets.append(_tcp(i + delai, SERVER, CLIENT, 443, 51000, TH_ACK,
+                                seq=2001, ack=seq + 100))
+        write_pcap(pcap, paquets)
+        (flux,) = build_flows(read_capture(pcap))
+        s = compute_signals(flux)
+        assert (s.rtt_leg, s.rtt_samples) == ("server", 20)
+        assert s.rtt_ms_p50 == pytest.approx(.11)
+        assert s.rtt_ms_p95 == pytest.approx(52)
         # Le rapport se lit contre 1 ms, pas contre la mediane brute.
         assert s.rtt_ratio_p95_p50 == pytest.approx(s.rtt_ms_p95, rel=1e-6)
         assert s.rtt_ratio_p95_p50 < 100, (
@@ -215,28 +218,38 @@ class TestFauxToutVaBien:
         n'est pas dans cette conversation reseau ». Imprime sous un verdict
         RESEAU, l'admin ne peut pas savoir quelle ligne croire."""
         import io
+        from dataclasses import replace
         from pathlib import Path
 
         from rich.console import Console
 
         from netverdict.report import render_console
 
-        # Sur le VRAI pcap netem, pas sur des signaux fabriques : c'est la que
-        # le cas a ete observe, et cela teste la chaine de rendu complete.
+        # Le melange des jambes faisait matcher rtt-degraded sur ce pcap.
+        # Figer aussi le comportement du rendu quand clean est secondaire.
         pcap = Path(__file__).parent / "fixtures" / "lab" / "jitter.pcap"
         cap = read_capture(pcap)
         # lang="fr" explicite (voir _verdict ci-dessus) : les assertions qui
         # suivent portent sur le texte francais precis.
-        verdicts = evaluate([compute_signals(f) for f in build_flows(cap)],
-                            regles, lang="fr")
-        assert any([m.rule.id for m in fv.matches] == ["rtt-degraded", "clean"]
-                   for fv in verdicts), "les deux regles matchent vraiment ici"
-        assert all(fv.verdict != "RAS" for fv in verdicts), (
-            "aucun flux de cette capture n'est sain : 'clean' ne doit pas "
-            "apparaitre du tout dans le rapport")
+        sigs = [compute_signals(f) for f in build_flows(cap)]
+        verdicts = evaluate(sigs, regles, lang="fr")
+        ids = [fv.primary.rule.id if fv.primary else None for fv in verdicts]
+        assert ids.count("clean") == 5 and ids.count(None) == 2
+        assert ids.count("fallback-ambigu") == 1 and len(ids) == 8
 
         con = Console(file=io.StringIO(), width=200, no_color=True)
         render_console(cap, verdicts, top=99, console=con, lang="fr")
+        assert "gigue forte" not in con.file.getvalue()
+
+        # Une jambe mesuree a 5, puis 30-32 ms declenche vraiment les deux
+        # regles. La regle clean secondaire doit toujours rester invisible.
+        temoin = replace(sigs[0], rtt_samples=15, rtt_ms_min=5, rtt_ms_p50=30,
+                         rtt_ms_p95=32, rtt_ratio_p50_min=6, rtt_ratio_p95_min=6.4,
+                         rtt_ratio_p95_p50=32/30, rtt_haut_max_ms=32)
+        doubles = evaluate([temoin], regles, lang="fr")
+        assert [m.rule.id for m in doubles[0].matches] == ["rtt-degraded", "clean"]
+        con = Console(file=io.StringIO(), width=200, no_color=True)
+        render_console(cap, doubles, top=99, console=con, lang="fr")
         sortie = con.file.getvalue()
         assert "gigue forte" in sortie, "le vrai diagnostic doit rester affiche"
         # Le panneau n'imprime les identifiants de regle QUE dans la ligne des

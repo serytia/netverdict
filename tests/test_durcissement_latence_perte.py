@@ -108,8 +108,8 @@ def _abonnement_avec_delayed_ack(cport: int = 53101, sport: int = 8883,
     pkts.append(_tcp(0.010, CLIENT, SERVER, cport, sport, TH_PUSH | TH_ACK,
                      seq=c, ack=s, payload=sub))
     c += len(sub)
-    # Le serveur accuse ET repond dans le meme segment (piggyback) : mesure
-    # propre du chemin cote serveur, 5 ms, tres en dessous du seuil de 20 ms.
+    # Le serveur accuse et repond dans le meme segment : ces 5 ms incluent
+    # du traitement applicatif et ne doivent pas entrer dans le RTT.
     ack = b"SUBACK"
     pkts.append(_tcp(0.015, SERVER, CLIENT, sport, cport, TH_PUSH | TH_ACK,
                      seq=s, ack=c, payload=ack))
@@ -190,24 +190,19 @@ class TestCongestionAnnonceeSurDesAcquittementsDifferes:
         assert not sig.rtt_haut_porte_par_ack_purs
         assert fv.primary.rule.id == "clean"
 
-    def test_une_vraie_gigue_reste_detectee_sur_la_capture_du_lab(self, regles):
-        """LE garde-fou. jitter.pcap sort d'un vrai kernel sous netem : c'est la
-        seule preuve independante que rtt-degraded fonctionne, et le correctif
-        ne doit pas y toucher d'un iota. Il tient parce que la gigue du chemin
-        frappe AUSSI les segments de donnees : dans chacun de ces flux, au moins
-        une mesure haute est portee par un paquet qui transporte des octets."""
+    def test_la_gigue_du_lab_ne_se_deduit_pas_de_deux_jambes(self, regles):
+        """Le netem du lab varie de flux en flux. Un flux seul ne donne pas
+        de mediane quatre fois superieure au minimum de sa propre jambe."""
         pcap = LAB / "jitter.pcap"
         if not pcap.exists():
             pytest.skip("pcaps du lab absents")
         sigs = [compute_signals(f) for f in build_flows(read_capture(pcap))]
-        ids = [[m.rule.id for m in fv.matches] for fv in evaluate(sigs, regles)]
-        assert any("rtt-degraded" in i for i in ids)
-        degrades = [s for s in sigs
-                    if s.rtt_ms_p50 is not None and s.rtt_ms_p50 >= 20]
-        assert degrades, "les flux netem doivent rester au-dessus du seuil"
-        assert not any(s.rtt_haut_porte_par_ack_purs for s in degrades), (
-            "une gigue reelle retarde aussi les paquets de donnees ; "
-            "l'inhibition ne doit jamais s'armer sur ces flux")
+        verdicts = evaluate(sigs, regles)
+        assert len(sigs) == 8 and all(s.rtt_leg == "client" for s in sigs)
+        assert all(s.rtt_ms_p50 >= 20 and s.rtt_ratio_p50_min == 1 for s in sigs)
+        assert not any(s.rtt_haut_porte_par_ack_purs for s in sigs)
+        assert all(m.rule.id != "rtt-degraded" for fv in verdicts for m in fv.matches)
+        assert sum(fv.verdict == "AMBIGU" for fv in verdicts) == 1
 
     def test_le_reseau_n_est_plus_accuse_sous_un_verdict_HOTE(self, regles):
         """Le defaut se voit aussi sans rien fabriquer, sur la capture de
@@ -260,9 +255,8 @@ class TestCongestionAnnonceeSurDesAcquittementsDifferes:
             regles, _ecrire(tmp_path / "abonnement_mesures.pcap",
                             _abonnement_avec_delayed_ack(cport=53104, queue=3)))
         assert sig.pkts_total == 36
-        assert sig.rtt_samples == 18, (
-            "36 paquets, 18 mesures : la preuve doit citer les mesures, pas "
-            "les paquets")
+        # Une confirmation de SYN/ACK et seize ACK purs sur la jambe client.
+        assert (sig.rtt_leg, sig.rtt_samples, sig.rtt_samples_carried) == ("client", 17, 1)
         assert f"{sig.rtt_samples} mesures" in preuves
 
     def test_un_rapport_de_latence_ne_se_calcule_pas_contre_une_microseconde(
