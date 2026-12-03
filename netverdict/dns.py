@@ -206,8 +206,12 @@ def _question_partielle(buf: bytes) -> Optional[str]:
     labels: list[str] = []
     while pos < len(buf):
         n = buf[pos]
-        if n == 0 or n & 0xC0:
-            return None                   # nom complet, ou compression : pas une coupe
+        if n & 0xC0:
+            return None                   # compression : pas une coupe du nom
+        if n == 0:
+            # Nom entier : c'est le type, juste derriere, que le snaplen a
+            # coupe. On rend le nom tel quel, sans points de suspension.
+            return _clean(".".join(x for x in labels if x)) or "..."
         pos += 1
         labels.append(buf[pos:pos + n].decode("ascii", "replace"))
         if pos + n > len(buf):
@@ -240,8 +244,11 @@ def parse_dns_datagram(ts: float, src: str, dst: str, sport: int, dport: int,
         dns_truncated=bool(flags & 0x0200),
         qdcount=qd, ancount=an,
         qname=qname, qtype=qtype,
+        # Seulement quand le snaplen a coupe : un nom illisible dans un
+        # message capture en entier (compression dans la question, message
+        # malforme) n'est pas « coupe par la capture ».
         qname_partial=(_question_partielle(payload)
-                       if (qd and qname is None) else None),
+                       if (qd and qname is None and coupe) else None),
         answers=answers, answers_readable=lisible,
         capture_truncated=coupe,
     )
@@ -357,16 +364,39 @@ def _cle(msg: DnsMsg) -> Optional[tuple]:
         # le cas de tout nom de plus de 34 caracteres avec le snaplen par
         # defaut de capture.sh). L'en-tete DNS (identifiant de transaction,
         # code de reponse) et l'en-tete UDP (ports) survivent, eux, a toutes
-        # les troncatures : la question et sa reponse s'apparient donc par
-        # (client, port du client, identifiant), sans le nom. Avant, ces
-        # messages n'allaient nulle part, l'etage UDP jugeait l'echange a
-        # leur place et un SERVFAIL sortait « echange UDP sans erreur »,
-        # code retour 0 (revue du 03/12/2026).
+        # les troncatures : la resolution se range sous le debut lu du nom,
+        # et la reponse y retrouve sa question par (port du client,
+        # identifiant). Avant, ces messages n'allaient nulle part, l'etage
+        # UDP jugeait l'echange a leur place et un SERVFAIL sortait « echange
+        # UDP sans erreur », code retour 0 (revue du 03/12/2026).
         if not msg.qdcount:
             return None                   # reponse sans question (RFC 8906)
-        port = msg.dport if msg.is_response else msg.sport
-        return (client, _NOM_COUPE, port, msg.txid)
+        if msg.qname_partial is None:
+            return None                   # illisible sans coupure : malforme
+        # Deux noms differents poses depuis le meme socket avec le meme
+        # identifiant (vers deux resolveurs) restent ainsi deux resolutions.
+        # Le type, lui, est hors capture : A et AAAA du meme nom partagent
+        # cette cle, build_resolutions les separe par l'identifiant.
+        return (client, _NOM_COUPE + msg.qname_partial.lower())
     return (client, msg.qname.lower(), msg.qtype)
+
+
+def _debut(nom: str) -> str:
+    """Le debut lu d'un nom coupe (sans ses points de suspension)."""
+    return nom[:-3] if nom.endswith("...") else nom
+
+
+def _noms_compatibles(a: str, b: str) -> bool:
+    """Deux lectures du MEME nom, coupees a des endroits differents : l'une
+    est le debut de l'autre."""
+    x, y = _clean(_debut(a)).lower(), _clean(_debut(b)).lower()
+    return x.startswith(y) or y.startswith(x)
+
+
+def _meme_nom(a: "DnsResolution", b: "DnsResolution") -> bool:
+    if not (a.qname_truncated or b.qname_truncated):
+        return a.qname.lower() == b.qname.lower()
+    return _noms_compatibles(a.qname, b.qname)
 
 
 def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = None,
@@ -394,6 +424,12 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
     # d'ouverture ; une resolution repondue en est RETIREE (plus rien ne peut
     # la recruter), une resolution hors fenetre y reste mais ne recrute plus.
     ouvertes: dict[tuple, list[DnsResolution]] = {}
+    # (client, port du client, txid) -> resolutions. Ne sert qu'a un cas : la
+    # question et sa reponse n'ont pas ete coupees au meme endroit, l'une se
+    # lit en entier et l'autre non, et leurs cles different. Une sous-interface
+    # VLAN suffit : `-i any -s 96` montre la question sans tag et la reponse
+    # avec, a quatre octets d'ecart.
+    par_socket: dict[tuple, list[DnsResolution]] = {}
 
     for m in ordered:
         k = _cle(m)
@@ -415,6 +451,22 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
                         if c.response is None and any(
                             a.txid == m.txid and a.sport == m.dport
                             for a in c.attempts)), None)
+            if res is None:
+                # Meme socket, meme txid, et un nom dont l'une des deux
+                # lectures est le debut de l'autre : c'est la reponse a cette
+                # question. Deux noms lus en entier et differents ne
+                # s'apparient jamais par ce chemin.
+                nom_m = m.qname or m.qname_partial
+                res = next((c for c in reversed(par_socket.get((k[0], m.dport, m.txid), []))
+                            if c.response is None and nom_m is not None
+                            and (c.qname_truncated or m.qname is None)
+                            and _noms_compatibles(c.qname, nom_m)), None)
+                if res is not None:
+                    candidates = ouvertes.get(_cle(res.attempts[0]), [])
+                    if m.qname is not None:
+                        # La reponse donne le nom entier : la resolution le prend.
+                        res.qname, res.qtype = m.qname, m.qtype
+                        res.qname_truncated = False
             # PAS de repli « la plus recente ouverte » : quand la question a
             # ete vue, l'appariement exact reussit toujours (txid et port
             # survivent a toutes les troncatures) ; quand elle ne l'a pas
@@ -443,17 +495,25 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
             # scans exigent `response is None`, la garder ne ferait que les
             # allonger - et sur une capture-flood du meme nom, les allonger
             # quadratiquement.
-            candidates.remove(res)
+            if res in candidates:
+                candidates.remove(res)
             continue
         # Question : reemission d'une resolution ouverte, ou nouvelle
         # resolution. Trois liens font la reemission - meme socket, meme
         # txid, ou un ecart compatible avec un timeout de resolveur. Une
         # question qui n'en a AUCUN (autre socket, autre txid, quelques
         # millisecondes d'ecart) est une resolution concurrente.
+        #
+        # Nom coupe : le type n'est pas lisible, et getaddrinfo pose A et
+        # AAAA du meme nom sur le meme socket a quelques microsecondes. Le
+        # socket seul ne fait donc plus une reemission ; il faut le meme
+        # socket ET le meme txid, ou l'ecart d'un timeout.
+        coupe = m.qname is None
         res = next((c for c in reversed(candidates)
                     if c.response is None
                     and m.ts - c.t_last_attempt <= NEW_RESOLUTION_GAP_S
-                    and (any(a.sport == m.sport or a.txid == m.txid
+                    and (any((a.sport == m.sport and a.txid == m.txid) if coupe
+                             else (a.sport == m.sport or a.txid == m.txid)
                              for a in c.attempts)
                          or m.ts - c.t_last_attempt >= CONCURRENT_GAP_S)),
                    None)
@@ -465,6 +525,9 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
             ouvertes.setdefault(k, []).append(res)
             resolutions.append(res)
         res.attempts.append(m)
+        vus = par_socket.setdefault((k[0], m.sport, m.txid), [])
+        if res not in vus:
+            vus.append(res)
         if m.dst not in res.resolvers:
             res.resolvers.append(m.dst)
 
@@ -495,7 +558,7 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
             # nom, et un repli TCP reussi sur l'un vaut pour l'autre).
             reponse_tcp = any(
                 autre.response is not None and autre.response.over_tcp
-                and autre.qname.lower() == res.qname.lower()
+                and _meme_nom(autre, res)
                 and autre.client == res.client
                 and autre.response.src in res.resolvers
                 and autre.response.ts >= res.response.ts

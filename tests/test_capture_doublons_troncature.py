@@ -16,12 +16,13 @@ import socket
 import struct
 
 import dpkt
-from dpkt.tcp import TH_ACK, TH_FIN, TH_PUSH, TH_SYN
+from dpkt.tcp import TH_ACK, TH_FIN, TH_PUSH, TH_RST, TH_SYN
 
 from make_fixtures import CLIENT, SERVER, _handshake, _tcp, write_pcap
 from netverdict.cli import main
+from netverdict.dns import parse_dns_datagram
 from netverdict.flows import build_flows
-from netverdict.pcap import read_capture
+from netverdict.pcap import _empreinte_sack, read_capture
 from netverdict.rules.engine import evaluate, load_rules
 from netverdict.signals import compute_signals
 
@@ -44,8 +45,9 @@ def _udp4(ts, src, dst, sport, dport, charge, ip_id):
         src=MAC_A, dst=MAC_B, type=dpkt.ethernet.ETH_TYPE_IP, data=ip)))
 
 
-def _udp6(ts, src, dst, sport, dport, charge):
-    u = dpkt.udp.UDP(sport=sport, dport=dport, data=charge)
+def _udp6(ts, src, dst, sport, dport, charge, somme=0):
+    # somme=0 : dpkt calcule la vraie somme de controle UDP a l'ecriture.
+    u = dpkt.udp.UDP(sport=sport, dport=dport, data=charge, sum=somme)
     u.ulen = 8 + len(charge)
     ip = dpkt.ip6.IP6(src=socket.inet_pton(socket.AF_INET6, src),
                       dst=socket.inet_pton(socket.AF_INET6, dst),
@@ -89,15 +91,38 @@ def _sack(gauche, droite):
     return bytes([1, 1, 5, 10]) + struct.pack(">II", gauche, droite)
 
 
-def _ecrit(tmp_path, nom, pkts, snaplen=None):
+def _horodatages(val, echo=1):
+    return bytes([1, 1, 8, 10]) + struct.pack(">II", val, echo)
+
+
+def _vlan(trame, vid=100):
+    """La meme trame avec un tag 802.1Q : quatre octets d'en-tete de plus."""
+    ts, buf = trame
+    return (ts, buf[:12] + b"\x81\x00" + struct.pack(">H", vid) + buf[12:])
+
+
+def _plus(trame, dt):
+    return (trame[0] + dt, trame[1])
+
+
+def _sll2(trame, ifindex=2):
+    """La meme trame sous l'en-tete de `tcpdump -i any` (LINUX_SLL2, 20 octets)."""
+    ts, buf = trame
+    proto = struct.unpack(">H", buf[12:14])[0]
+    return (ts, struct.pack(">HHIHBB8s", proto, 0, ifindex, 1, 0, 6,
+                            MAC_A + b"\x00\x00") + buf[14:])
+
+
+def _ecrit(tmp_path, nom, pkts, snaplen=None, linktype=1):
     chemin = tmp_path / f"{nom}.pcap"
     pkts = sorted(pkts, key=lambda p: p[0])
-    if snaplen is None:
+    if snaplen is None and linktype == 1:
         write_pcap(chemin, pkts)
         return chemin
     # Ecriture a la main : chaque trame coupee a `snaplen`, comme tcpdump -s.
+    snaplen = snaplen or 262144
     with open(chemin, "wb") as f:
-        f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, snaplen, 1))
+        f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, snaplen, linktype))
         for ts, buf in pkts:
             sec = int(ts)
             pris = buf[:snaplen]
@@ -197,9 +222,9 @@ class TestPortRecycleSansSynInitial:
                 _tcp(0.010, CLIENT, SERVER, 51300, 443, PA, seq=1001, ack=2001,
                      payload=b"q" * 100),
                 _tcp(0.011, SERVER, CLIENT, 443, 51300, TH_ACK, seq=2001, ack=1101)]
-        chemin = tmp_path / "ordre.pcap"
-        write_pcap(chemin, pkts)                    # ordre du fichier conserve
-        assert len(build_flows(read_capture(chemin))) == 1
+        # La lecture trie par horodatage : ce sont les 5 us qui placent le
+        # SYN/ACK devant son SYN, pas l'ordre d'ecriture.
+        assert len(build_flows(read_capture(_ecrit(tmp_path, "ordre", pkts)))) == 1
 
     def test_syn_lu_apres_les_paquets_de_sa_connexion(self, tmp_path):
         # Deux captures fusionnees aux horloges decalees, ou `-i any` qui
@@ -296,7 +321,14 @@ class TestNomDnsCoupeParLeSnaplen:
     def test_la_question_est_bien_coupee_a_96_octets(self):
         # 14 (Ethernet) + 20 (IP) + 8 (UDP) + 12 (en-tete DNS) = 54 ; il reste
         # 42 octets, le nom en demande 44 sur le fil.
-        assert len(self._paire(2)[0][1]) > 96
+        trame = self._paire(2)[0][1]
+        assert len(trame) > 96
+        dns_capture = trame[:96][42:]
+        msg = parse_dns_datagram(0.0, CLIENT, RESOLVEUR, 54400, 53, dns_capture,
+                                 declared_len=len(trame) - 42)
+        assert msg.qname is None and msg.capture_truncated
+        assert msg.qname_partial.startswith("orders-db.prod")
+        assert msg.qname_partial.endswith("...")
 
     def test_servfail_reste_un_servfail(self, tmp_path, capsys):
         code, d = _json(capsys, _ecrit(tmp_path, "s96", self._paire(2), snaplen=96))
@@ -347,7 +379,8 @@ class TestNomDnsCoupeParLeSnaplen:
                 + self._paire(0, txid=0x1112, cport=54411, nom=autre, t=0.002, ip_id=400))
         code, d = _json(capsys, _ecrit(tmp_path, "deux96", pkts, snaplen=96))
         assert code == 1
-        assert sorted(_ids(e)[0] for e in d["dns"]) == ["dns-clean", "dns-servfail"]
+        par_nom = {e["signals"]["qname"][:11]: _ids(e)[0] for e in d["dns"]}
+        assert par_nom == {"orders-db.p": "dns-servfail", "billing-api": "dns-clean"}
 
     def test_question_coupee_sans_reponse(self, tmp_path, capsys):
         q = _dns(0x3333, NOM_LONG)
@@ -364,7 +397,8 @@ class TestNomDnsCoupeParLeSnaplen:
         # rien dire. L'etage UDP ne doit pas en conclure « echange sans erreur ».
         pkts = [_udp4(0.0, CLIENT, RESOLVEUR, 54430, 53, b"\x12\x34\x01", 700),
                 _udp4(0.010, RESOLVEUR, CLIENT, 53, 54430, b"\x12\x34\x81", 701)]
-        _code, d = _json(capsys, _ecrit(tmp_path, "illisible", pkts))
+        code, d = _json(capsys, _ecrit(tmp_path, "illisible", pkts))
+        assert code == 0 and len(d["udp"]) == 1 and d["dns"] == []
         assert not any("udp-exchange-ok" in _ids(e) for e in d["udp"])
 
     def test_temoin_echange_udp_hors_port_53(self, tmp_path, capsys):
@@ -503,3 +537,448 @@ class TestDedoublonnageTcp:
                  ip_id=0)]
         (fl, _sig, _), = _flux(_ecrit(tmp_path, "id0", pkts))
         assert fl.dup_capture_skipped == 0
+
+
+# ------------------------------------------------- retours de relecture
+# Chaque cas ci-dessous a d'abord ete un verdict faux que le premier jet du
+# correctif introduisait ou laissait passer (relecture du 03/12/2026).
+class TestDecoupageCasLimites:
+    def test_syn_fast_open_reste_avec_sa_connexion(self, tmp_path):
+        # RFC 7413 : le SYN porte 100 octets, le SYN/ACK acquitte ISN+1+100.
+        # Lu apres son SYN/ACK, ce SYN doit quand meme etre reconnu.
+        pkts = [_tcp(0.000000, SERVER, CLIENT, 443, 51303, TH_SYN | TH_ACK,
+                     seq=2000, ack=1101),
+                _tcp(0.000005, CLIENT, SERVER, 51303, 443, TH_SYN, seq=1000,
+                     payload=b"q" * 100),
+                _tcp(0.001, CLIENT, SERVER, 51303, 443, TH_ACK, seq=1101, ack=2001),
+                _tcp(0.010, SERVER, CLIENT, 443, 51303, PA, seq=2001, ack=1101,
+                     payload=b"r" * 200),
+                _tcp(0.011, CLIENT, SERVER, 51303, 443, TH_ACK, seq=1101, ack=2201)]
+        (fl, sig, fv), = _flux(_ecrit(tmp_path, "tfo", pkts))
+        assert sig.retrans_total == 0 and fv.primary.rule.id == "clean"
+
+    def test_syn_fast_open_lu_tard_ne_fabrique_pas_un_refus(self, tmp_path):
+        # Le serveur a repondu 200 octets puis coupe : c'est un RST en cours
+        # de session, pas « rien n'ecoute sur ce port ».
+        pkts = [_tcp(0.000, SERVER, CLIENT, 443, 51304, TH_SYN | TH_ACK,
+                     seq=2000, ack=1101),
+                _tcp(0.001, CLIENT, SERVER, 51304, 443, TH_ACK, seq=1101, ack=2001),
+                _tcp(0.002, SERVER, CLIENT, 443, 51304, PA, seq=2001, ack=1101,
+                     payload=b"r" * 200),
+                _tcp(0.003, CLIENT, SERVER, 51304, 443, TH_SYN, seq=1000,
+                     payload=b"q" * 100),
+                _tcp(0.004, SERVER, CLIENT, 443, 51304, TH_RST | TH_ACK,
+                     seq=2201, ack=1101)]
+        (fl, sig, fv), = _flux(_ecrit(tmp_path, "tfo_tard", pkts))
+        assert sig.rst_to_syn is False
+        assert "rst-to-syn" not in [m.rule.id for m in fv.matches]
+
+    def test_syn_reconnu_par_les_seuls_paquets_du_client(self, tmp_path):
+        # Aucun SYN/ACK dans le flux : seul le numero des paquets du client
+        # (ISN+1) designe ce SYN comme le leur.
+        pkts = [_tcp(0.001, CLIENT, SERVER, 51305, 443, TH_ACK, seq=1001, ack=2001),
+                _tcp(0.002, CLIENT, SERVER, 51305, 443, PA, seq=1001, ack=2001,
+                     payload=b"q" * 100),
+                _tcp(0.003, CLIENT, SERVER, 51305, 443, TH_SYN, seq=1000),
+                _tcp(0.004, SERVER, CLIENT, 443, 51305, TH_ACK, seq=2001, ack=1101)]
+        assert len(build_flows(read_capture(_ecrit(tmp_path, "client", pkts)))) == 1
+
+    def test_vieux_synack_ne_retient_pas_la_connexion_suivante(self, tmp_path):
+        # Le SYN/ACK acquitte un AUTRE numero : reste d'une connexion d'avant
+        # la capture. Fusionne avec les SYN suivants, il les faisait passer
+        # pour « repondus » et une connexion sans reponse ne disait rien.
+        pkts = [_tcp(0.0, SERVER, CLIENT, 443, 51310, TH_SYN | TH_ACK,
+                     seq=7000, ack=9999)]
+        pkts += [_tcp(t, CLIENT, SERVER, 51310, 443, TH_SYN, seq=5000)
+                 for t in (1.0, 2.0, 4.0, 8.0)]
+        res = _flux(_ecrit(tmp_path, "vieux_synack", pkts))
+        assert len(res) == 2
+        assert res[1][1].syn_count == 4
+        assert res[1][2].primary.rule.id == "syn-no-answer"
+
+
+class TestDoublonsUdpCasLimites:
+    @staticmethod
+    def _typee(txid, nom, qtype, reponse=False, adresse=None):
+        corps = bytearray(_dns(txid, nom, reponse, 0, adresse))
+        fin_question = 12 + len(nom) + 2
+        corps[fin_question:fin_question + 2] = struct.pack(">H", qtype)
+        return bytes(corps)
+
+    def test_copies_entrelacees_de_a_et_aaaa(self, tmp_path, capsys):
+        # glibc envoie A et AAAA dans le meme appel, sur le meme socket : sur
+        # un pont, les copies arrivent entrelacees (A, AAAA, A', AAAA').
+        nom = "api.example.com"
+        qa = _udp4(0.000000, CLIENT, RESOLVEUR, 54500, 53, self._typee(0x1111, nom, 1), 800)
+        q4 = _udp4(0.000008, CLIENT, RESOLVEUR, 54500, 53, self._typee(0x1112, nom, 28), 801)
+        ra = _udp4(0.004000, RESOLVEUR, CLIENT, 53, 54500,
+                   self._typee(0x1111, nom, 1, True, "10.1.2.3"), 950)
+        r4 = _udp4(0.004009, RESOLVEUR, CLIENT, 53, 54500,
+                   self._typee(0x1112, nom, 28, True), 951)
+        pkts = [qa, q4, _plus(qa, 20e-6), _plus(q4, 20e-6),
+                ra, r4, _plus(ra, 20e-6), _plus(r4, 20e-6)]
+        code, d = _json(capsys, _ecrit(tmp_path, "entrelace", pkts))
+        assert code == 0
+        assert [_ids(e) for e in d["dns"]] == [["dns-clean"], ["dns-clean"]]
+        assert [e["signals"]["attempts"] for e in d["dns"]] == [1, 1]
+        assert d["stats"]["udp_dup_capture_skipped"] == 4
+
+    def test_copies_coupees_a_quatre_octets_d_ecart(self, tmp_path, capsys):
+        # Sous-interface VLAN et `-i any -s 96` : la question sort sans tag
+        # puis avec, la reponse entre avec tag puis sans. Les deux copies ne
+        # sont pas coupees au meme octet.
+        nom = "orders-db.prod.eu-west-1.internal.corp"            # 38 caracteres
+        q = _udp4(0.000, CLIENT, RESOLVEUR, 54400, 53, _dns(0x2222, nom), 700)
+        r = _udp4(0.005, RESOLVEUR, CLIENT, 53, 54400,
+                  _dns(0x2222, nom, True, 0, "10.1.2.3"), 900)
+        pkts = [q, _vlan(_plus(q, 10e-6)), _vlan(r), _plus(r, 10e-6)]
+        code, d = _json(capsys, _ecrit(tmp_path, "vlan96", pkts, snaplen=96))
+        assert code == 0
+        assert [_ids(e) for e in d["dns"]] == [["dns-clean"]]
+        assert d["dns"][0]["signals"]["attempts"] == 1
+        assert d["dns"][0]["signals"]["qname"] == nom
+        assert d["stats"]["udp_dup_capture_skipped"] == 2
+        assert d["stats"]["dns_orphelins"] == 0
+
+    def test_vraie_reemission_en_ipv6_reste_comptee(self, tmp_path):
+        # Sans identifiant IP, seul le delai separe une reemission (300 ms)
+        # d'un doublon de capture (quelques dizaines de microsecondes).
+        q = _dns(0x4444, "api.corp.local")
+        pkts = [_udp6(1.0, C6, S6, 54321, 53, q), _udp6(1.3, C6, S6, 54321, 53, q)]
+        cap = read_capture(_ecrit(tmp_path, "retry6", pkts))
+        assert cap.stats.udp_dup_capture == 0 and len(cap.udp_packets) == 2
+
+    ENTETE_SIP = b"INVITE sip:support@voice-gw.prod.eu-west-1.corp.example SIP/2.0\r\n"
+
+    def _deux_invite(self, somme=0):
+        un = self.ENTETE_SIP + b"Call-ID: aaa\r\n" + b"x" * 300
+        deux = self.ENTETE_SIP + b"Call-ID: bbb\r\n" + b"x" * 300
+        return [_udp6(1.000000, C6, S6, 5060, 5060, un, somme),
+                _udp6(1.000050, C6, S6, 5060, 5060, deux, somme)]
+
+    def test_la_somme_de_controle_separe_deux_datagrammes_coupes(self, tmp_path, capsys):
+        # Deux requetes DISTINCTES, de meme longueur, a 50 us, sans
+        # identifiant IP, qui ne different qu'au-dela des octets captures.
+        # L'en-tete UDP, lui, est toujours la : leurs sommes different.
+        chemin = _ecrit(tmp_path, "sip96", self._deux_invite(), snaplen=96)
+        cap = read_capture(chemin)
+        assert (cap.stats.udp_dup_capture, len(cap.udp_packets)) == (0, 2)
+        code, d = _json(capsys, chemin)
+        assert code == 1
+        assert [_ids(e) for e in d["udp"]] == [["udp-known-service-silent"]]
+
+    def test_limite_assumee_datagrammes_indiscernables_a_s96(self, tmp_path):
+        # Meme cas capture SUR l'hote emetteur : la carte calcule la somme
+        # apres la capture, le champ ne porte qu'une valeur d'attente, la
+        # meme pour deux datagrammes de meme longueur. Plus rien ne les
+        # separe dans les octets captures. Limite ecrite au README ; la
+        # capture entiere les compte tous deux.
+        pkts = self._deux_invite(somme=0x1c3f)
+        coupe = read_capture(_ecrit(tmp_path, "sip96_offload", pkts, snaplen=96))
+        entier = read_capture(_ecrit(tmp_path, "sip_offload", pkts))
+        assert (coupe.stats.udp_dup_capture, len(coupe.udp_packets)) == (1, 1)
+        assert (entier.stats.udp_dup_capture, len(entier.udp_packets)) == (0, 2)
+
+
+class TestNomDnsCoupeCasLimites:
+    NOM38 = "orders-db.prod.eu-west-1.internal.corp"
+
+    def _echange(self, question_avec_tag):
+        q = _udp4(0.000, CLIENT, RESOLVEUR, 54400, 53, _dns(0x2222, self.NOM38), 700)
+        r = _udp4(0.005, RESOLVEUR, CLIENT, 53, 54400,
+                  _dns(0x2222, self.NOM38, True, 0, "10.1.2.3"), 900)
+        fin = [_udp4(6.0, CLIENT, SERVER, 40001, 9999, b"x", 701)]
+        return ([_vlan(q), r] if question_avec_tag else [q, _vlan(r)]) + fin
+
+    def test_question_coupee_reponse_lue_en_entier(self, tmp_path, capsys):
+        # Quatre octets d'en-tete de plus d'un cote : la question est coupee
+        # dans le nom, la reponse le porte en entier. Sans appariement, la
+        # resolution sortait « le serveur DNS ne repond pas », RESEAU.
+        code, d = _json(capsys, _ecrit(tmp_path, "q_coupee", self._echange(True),
+                                       snaplen=96))
+        assert code == 0
+        assert [_ids(e) for e in d["dns"]] == [["dns-clean"]]
+        sig = d["dns"][0]["signals"]
+        assert (sig["qname"], sig["qname_truncated"]) == (self.NOM38, False)
+        assert d["stats"]["dns_orphelins"] == 0
+
+    def test_question_lue_en_entier_reponse_coupee(self, tmp_path, capsys):
+        code, d = _json(capsys, _ecrit(tmp_path, "r_coupee", self._echange(False),
+                                       snaplen=96))
+        assert code == 0
+        assert [_ids(e) for e in d["dns"]] == [["dns-clean"]]
+        assert d["dns"][0]["signals"]["qname"] == self.NOM38
+        assert d["stats"]["dns_orphelins"] == 0
+
+    def test_un_autre_nom_sur_le_meme_socket_ne_s_apparie_pas(self, tmp_path, capsys):
+        # Meme port, meme identifiant, mais la reponse porte un nom qui ne
+        # commence pas comme la question : ce n'est pas sa reponse.
+        q = _vlan(_udp4(0.000, CLIENT, RESOLVEUR, 54400, 53, _dns(0x2222, self.NOM38), 700))
+        r = _udp4(0.005, RESOLVEUR, CLIENT, 53, 54400,
+                  _dns(0x2222, "billing-api.prod.eu-west-1.internal.io", True, 0,
+                       "10.1.2.3"), 900)
+        fin = [_udp4(6.0, CLIENT, SERVER, 40001, 9999, b"x", 701)]
+        code, d = _json(capsys, _ecrit(tmp_path, "autre_nom", [q, r] + fin, snaplen=96))
+        assert code == 1
+        assert [_ids(e) for e in d["dns"]] == [["dns-no-answer"]]
+        assert d["stats"]["dns_orphelins"] == 1
+
+    def _deux_resolveurs(self, rcode):
+        # Deux noms differents, meme socket, meme identifiant, deux serveurs.
+        second = "10.0.0.54"
+        autre = "billing-api.prod.eu-west-1.elb.amazonaws.com"
+        return [_udp4(0.000, CLIENT, RESOLVEUR, 51234, 53, _dns(0x4567, NOM_LONG), 740),
+                _udp4(0.001, CLIENT, second, 51234, 53, _dns(0x4567, autre), 741),
+                _udp4(0.004, RESOLVEUR, CLIENT, 53, 51234,
+                      _dns(0x4567, NOM_LONG, True, rcode,
+                           "10.1.2.3" if rcode == 0 else None), 940),
+                _udp4(0.005, second, CLIENT, 53, 51234,
+                      _dns(0x4567, autre, True, 0, "10.1.2.4"), 941)]
+
+    def test_deux_noms_coupes_meme_socket_meme_identifiant(self, tmp_path, capsys):
+        # Sans le debut du nom dans la cle, la reponse du second serveur
+        # fermait la question posee au premier : « reponse apres
+        # reemission », RESEAU, pour deux resolutions saines.
+        code, d = _json(capsys, _ecrit(tmp_path, "deux_res96", self._deux_resolveurs(0),
+                                       snaplen=96))
+        assert code == 0
+        assert [_ids(e) for e in d["dns"]] == [["dns-clean"], ["dns-clean"]]
+        assert [e["signals"]["attempts"] for e in d["dns"]] == [1, 1]
+        assert d["stats"]["dns_orphelins"] == 0
+
+    def test_le_servfail_du_premier_resolveur_n_est_pas_efface(self, tmp_path, capsys):
+        code, d = _json(capsys, _ecrit(tmp_path, "deux_res_ko96", self._deux_resolveurs(2),
+                                       snaplen=96))
+        assert code == 1
+        par_nom = {e["signals"]["qname"][:11]: _ids(e)[0] for e in d["dns"]}
+        assert par_nom == {"orders-db.p": "dns-servfail", "billing-api": "dns-clean"}
+
+    def test_reemission_coupee_au_nouvel_identifiant_comme_en_entier(self, tmp_path, capsys):
+        # Meme socket, nouvel identifiant apres une seconde de silence : une
+        # seule resolution lente, deux tentatives, coupee ou non.
+        pkts = [_udp4(0.000, CLIENT, RESOLVEUR, 51234, 53, _dns(0x4001, NOM_LONG), 750),
+                _udp4(1.000, CLIENT, RESOLVEUR, 51234, 53, _dns(0x4002, NOM_LONG), 751),
+                _udp4(1.005, RESOLVEUR, CLIENT, 53, 51234,
+                      _dns(0x4002, NOM_LONG, True, 0, "10.1.2.3"), 950)]
+        vus = []
+        for nom, snaplen in (("reessai", None), ("reessai96", 96)):
+            code, d = _json(capsys, _ecrit(tmp_path, nom, pkts, snaplen=snaplen))
+            vus.append((code, [_ids(e) for e in d["dns"]],
+                        [e["signals"]["attempts"] for e in d["dns"]]))
+        assert vus[0] == vus[1]
+        assert vus[0][0] == 1 and vus[0][2] == [2]
+
+    def test_a_et_aaaa_coupes_sur_le_meme_socket(self, tmp_path, capsys):
+        # musl et glibc : deux questions du meme nom, meme socket, deux
+        # identifiants. Coupees, elles restent deux resolutions repondues.
+        pkts = []
+        for i, txid in enumerate((0x5551, 0x5552)):
+            pkts += [_udp4(i * 1e-5, CLIENT, RESOLVEUR, 54440, 53,
+                           _dns(txid, NOM_LONG), 720 + i),
+                     _udp4(0.004 + i * 1e-5, RESOLVEUR, CLIENT, 53, 54440,
+                           _dns(txid, NOM_LONG, True, 0, "10.1.2.3"), 920 + i)]
+        code, d = _json(capsys, _ecrit(tmp_path, "paire96", pkts, snaplen=96))
+        assert code == 0
+        assert [_ids(e) for e in d["dns"]] == [["dns-clean"], ["dns-clean"]]
+        assert [e["signals"]["attempts"] for e in d["dns"]] == [1, 1]
+
+    def _repli_tcp(self, nom_tcp):
+        tc = bytearray(_dns(0x2222, NOM_LONG, True, 0, None))
+        tc[2] |= 0x02                                          # TC=1
+        qt = _dns(0x2223, nom_tcp)
+        rt = _dns(0x2223, nom_tcp, True, 0, "10.1.2.3")
+        return [
+            # Connexion TCP/53 ouverte bien avant : le resolveur la reutilise.
+            _tcp(0.0000, CLIENT, RESOLVEUR, 55000, 53, TH_SYN, seq=1000),
+            _tcp(0.0003, RESOLVEUR, CLIENT, 53, 55000, TH_SYN | TH_ACK, seq=2000, ack=1001),
+            _tcp(0.0006, CLIENT, RESOLVEUR, 55000, 53, TH_ACK, seq=1001, ack=2001),
+            _udp4(5.000, CLIENT, RESOLVEUR, 54400, 53, _dns(0x2222, NOM_LONG), 710),
+            _udp4(5.010, RESOLVEUR, CLIENT, 53, 54400, bytes(tc), 910),
+            _tcp(5.012, CLIENT, RESOLVEUR, 55000, 53, PA, seq=1001, ack=2001,
+                 payload=struct.pack(">H", len(qt)) + qt),
+            _tcp(5.020, RESOLVEUR, CLIENT, 53, 55000, PA, seq=2001,
+                 ack=1003 + len(qt), payload=struct.pack(">H", len(rt)) + rt),
+            _tcp(5.021, CLIENT, RESOLVEUR, 55000, 53, TH_ACK, seq=1003 + len(qt),
+                 ack=2003 + len(rt)),
+        ]
+
+    def test_repli_tcp_d_un_nom_coupe_sur_connexion_reutilisee(self, tmp_path, capsys):
+        # En TCP l'en-tete est plus long : le MEME nom est coupe plus tot
+        # qu'en UDP. Les deux debuts se comparent, ils ne sont pas egaux.
+        code, d = _json(capsys, _ecrit(tmp_path, "repli96", self._repli_tcp(NOM_LONG),
+                                       snaplen=96))
+        assert code == 0
+        assert not any("dns-truncated-no-tcp-retry" in _ids(e) for e in d["dns"])
+
+    def test_repli_tcp_d_un_autre_nom_ne_compte_pas(self, tmp_path, capsys):
+        autre = "billing-api.prod.eu-west-1.elb.amazonaws.com"
+        code, d = _json(capsys, _ecrit(tmp_path, "repli_autre96", self._repli_tcp(autre),
+                                       snaplen=96))
+        assert code == 1
+        assert any("dns-truncated-no-tcp-retry" in _ids(e) for e in d["dns"])
+
+    def test_nom_illisible_sans_coupure_n_est_pas_dit_coupe(self, tmp_path, capsys):
+        # Datagramme capture en entier dont la question commence par un
+        # pointeur de compression : illisible, mais pas « coupe par la
+        # capture ». Il reste hors des resolutions, comme avant.
+        tordu = struct.pack(">HHHHHH", 0x7777, 0x0100, 1, 0, 0, 0) + b"\xc0\x0c\x00\x01\x00\x01"
+        pkts = [_udp4(0.0, CLIENT, RESOLVEUR, 54450, 53, tordu, 730)]
+        _code, d = _json(capsys, _ecrit(tmp_path, "tordu", pkts))
+        assert d["dns"] == []
+        assert d["stats"]["dns_orphelins"] == 1
+
+
+class TestDedoublonnageTcpCasLimites:
+    def test_empreinte_des_blocs_sack(self):
+        ts = _horodatages(100)
+        assert _empreinte_sack(b"", 0) == 0
+        assert _empreinte_sack(ts, 12) == 0
+        un, deux = _sack(3000, 4000), _sack(3000, 5000)
+        assert _empreinte_sack(ts + un, 24) > 0
+        assert _empreinte_sack(ts + un, 24) != _empreinte_sack(ts + deux, 24)
+        # Les horodatages ne comptent pas : seuls les blocs SACK decident.
+        assert _empreinte_sack(_horodatages(900) + un, 24) == _empreinte_sack(ts + un, 24)
+        # Coupe au milieu des blocs, ou avant qu'on sache s'il y en a.
+        assert _empreinte_sack((ts + un)[:16], 24) == -1
+        assert _empreinte_sack((ts + un)[:22], 24) == -1
+        assert _empreinte_sack(ts, 24) == -1
+        assert _empreinte_sack(ts[:7], 12) == -1
+
+    def test_fenetre_rouverte_en_ipv4_a_identifiant_ip_fixe(self, tmp_path):
+        # Une pile qui emet tous ses paquets avec le meme identifiant IP non
+        # nul : la fenetre rouverte 40 us apres sa fermeture n'est pas une
+        # copie, sa fenetre differe.
+        def c(t, flags, seq, ack, charge=b"", win=65535):
+            return _tcp(t, CLIENT, SERVER, 51410, 443, flags, seq=seq, ack=ack,
+                        win=win, payload=charge, ip_id=77)
+
+        def s(t, flags, seq, ack, charge=b""):
+            return _tcp(t, SERVER, CLIENT, 443, 51410, flags, seq=seq, ack=ack,
+                        payload=charge)
+
+        pkts = _handshake(0.0, 51410, 443) + [
+            c(0.005, PA, 1001, 2001, b"G" * 100),
+            s(0.006, PA, 2001, 1101, b"D" * 1448),
+            c(0.010000, TH_ACK, 1101, 3449, win=0),
+            c(0.010040, TH_ACK, 1101, 3449, win=65535),
+            s(0.510, PA, 3449, 1101, b"D" * 1448),
+            c(0.511, TH_ACK, 1101, 4897),
+            c(0.520, TH_FIN | TH_ACK, 1101, 4897),
+            s(0.521, TH_FIN | TH_ACK, 4897, 1102),
+            c(0.522, TH_ACK, 1102, 4898)]
+        (fl, sig, fv), = _flux(_ecrit(tmp_path, "fen4_id_fixe", pkts))
+        assert fl.dup_capture_skipped == 0
+        assert sig.zw_max_ms_from_client < 1.0
+        assert "zero-window-client" not in [m.rule.id for m in fv.matches]
+
+    @staticmethod
+    def _deux_fois(pkts, t, du_client, flags, seq, ack, charge=b"", tsval=0, decale=0):
+        """Le paquet et sa copie 20 us plus tard, horodatage TCP decale."""
+        pkts.append(_tcp6(t, du_client, flags, seq, ack, charge,
+                          opts=_horodatages(tsval)))
+        pkts.append(_tcp6(t + 20e-6, du_client, flags, seq, ack, charge,
+                          opts=_horodatages(tsval + decale)))
+
+    def test_horodatages_reecrits_en_ipv6_restent_des_doublons(self, tmp_path):
+        # Un equipement qui reecrit les horodatages TCP, capture sur ses deux
+        # interfaces : chaque trame existe deux fois, avec des options
+        # differentes. Comparer les options entieres gardait toutes les
+        # copies : 47 % de « retransmissions », RESEAU, sans une perte.
+        p = []
+        d = self._deux_fois
+        d(p, 0.000, True, TH_SYN, 1000, 0, tsval=100, decale=800)
+        d(p, 0.001, False, TH_SYN | TH_ACK, 2000, 1001, tsval=500, decale=300)
+        d(p, 0.002, True, TH_ACK, 1001, 2001, tsval=102, decale=800)
+        d(p, 0.010, True, PA, 1001, 2001, b"q" * 100, tsval=110, decale=800)
+        s = 2001
+        for i in range(20):
+            t = 0.050 + i * 0.005
+            d(p, t, False, TH_ACK, s, 1101, b"d" * 1448, tsval=550 + i, decale=300)
+            s += 1448
+            d(p, t + 0.001, True, TH_ACK, 1101, s, tsval=151 + i, decale=800)
+        (fl, sig, fv), = _flux(_ecrit(tmp_path, "tsval6", p))
+        assert fl.dup_capture_skipped == len(p) // 2
+        assert sig.retrans_total == 0
+        assert fv.primary.rule.id == "clean"
+
+    def _reordonnancement(self, copie):
+        """Un segment arrive 0,8 ms en retard : DEUX ACK dupliques reels,
+        avec SACK. `copie(trame)` rend la liste des trames capturees."""
+        p = []
+        T = _horodatages(100)
+
+        def vu(t, du_client, flags, seq, ack, charge=b"", opts=T):
+            p.extend(copie(_tcp6(t, du_client, flags, seq, ack, charge, opts=opts)))
+
+        vu(0.000, True, TH_SYN, 1000, 0)
+        vu(0.001, False, TH_SYN | TH_ACK, 2000, 1001)
+        vu(0.002, True, TH_ACK, 1001, 2001)
+        vu(0.010, True, PA, 1001, 2001, b"q" * 100)
+        s = 2001
+        vu(0.0200, False, TH_ACK, s, 1101, b"d" * 1000)
+        vu(0.0202, True, TH_ACK, 1101, s + 1000)
+        vu(0.0210, False, TH_ACK, s + 2000, 1101, b"d" * 1000)
+        vu(0.0212, True, TH_ACK, 1101, s + 1000, opts=T + _sack(s + 2000, s + 3000))
+        vu(0.0214, False, TH_ACK, s + 3000, 1101, b"d" * 1000)
+        vu(0.0216, True, TH_ACK, 1101, s + 1000, opts=T + _sack(s + 2000, s + 4000))
+        vu(0.0218, False, TH_ACK, s + 1000, 1101, b"d" * 1000)        # le retardataire
+        vu(0.0220, True, TH_ACK, 1101, s + 4000)
+        for i in range(4, 24):
+            t = 0.030 + i * 0.002
+            vu(t, False, TH_ACK, s + i * 1000, 1101, b"d" * 1000)
+            vu(t + 0.0002, True, TH_ACK, 1101, s + (i + 1) * 1000)
+        return p
+
+    def test_sous_interface_vlan_a_s96_en_ipv6(self, tmp_path):
+        # Chaque trame vue sans tag puis avec : a `-s 96`, les options des
+        # deux copies sont coupees a quatre octets d'ecart. Deux ACK dupliques
+        # reels ne doivent pas en devenir quatre (donc une « perte reclamee »).
+        seul = self._reordonnancement(lambda tr: [tr])
+        double = self._reordonnancement(lambda tr: [tr, _vlan(_plus(tr, 10e-6))])
+        (_, temoin, fv_t), = _flux(_ecrit(tmp_path, "seul96", seul, snaplen=96))
+        (fl, sig, fv), = _flux(_ecrit(tmp_path, "vlan96", double, snaplen=96))
+        assert fl.dup_capture_skipped == len(seul)
+        assert (sig.retrans_total, sig.dup_ack_bursts_from_client) == \
+               (temoin.retrans_total, temoin.dup_ack_bursts_from_client) == (0, 0)
+        assert fv.primary.rule.id == fv_t.primary.rule.id == "clean"
+
+    def _perte_sous_any(self):
+        """Un segment perdu, trois ACK dupliques a 30 et 45 us (horodatages et
+        SACK, les reglages par defaut de Linux), renvoi rapide 1,5 ms apres."""
+        p = []
+        T = _horodatages(100)
+        s = 2001
+        p += [_tcp6(0.000, True, TH_SYN, 1000, 0, opts=T),
+              _tcp6(0.001, False, TH_SYN | TH_ACK, 2000, 1001, opts=T),
+              _tcp6(0.002, True, TH_ACK, 1001, 2001, opts=T),
+              _tcp6(0.010, True, PA, 1001, 2001, b"q" * 100, opts=T),
+              _tcp6(0.0200, False, TH_ACK, s, 1101, b"d" * 1000, opts=T),
+              _tcp6(0.0202, True, TH_ACK, 1101, s + 1000, opts=T)]
+        for i, dt in enumerate((0.0, 30e-6, 75e-6)):
+            p.append(_tcp6(0.0210 + dt, False, TH_ACK, s + 2000 + i * 1000, 1101,
+                           b"d" * 1000, opts=T))
+            p.append(_tcp6(0.0211 + dt, True, TH_ACK, 1101, s + 1000,
+                           opts=T + _sack(s + 2000, s + 3000 + i * 1000)))
+        p.append(_tcp6(0.0226, False, TH_ACK, s + 1000, 1101, b"d" * 1000, opts=T))
+        p.append(_tcp6(0.0228, True, TH_ACK, 1101, s + 5000, opts=T))
+        for i in range(5, 25):
+            t = 0.030 + i * 0.002
+            p.append(_tcp6(t, False, TH_ACK, s + i * 1000, 1101, b"d" * 1000, opts=T))
+            p.append(_tcp6(t + 0.0002, True, TH_ACK, 1101, s + (i + 1) * 1000, opts=T))
+        return [_sll2(x) for x in p]
+
+    def test_perte_vue_sous_any_quand_les_blocs_sack_sont_captures(self, tmp_path):
+        (fl, sig, _fv), = _flux(_ecrit(tmp_path, "any", self._perte_sous_any(),
+                                       linktype=276))
+        assert fl.dup_capture_skipped == 0
+        assert (sig.dup_ack_bursts_from_client, sig.retrans_total) == (1, 1)
+
+    def test_limite_assumee_blocs_sack_coupes_a_s96(self, tmp_path):
+        # `-i any -s 96` en IPv6 : 20 + 40 + 20 octets d'en-tetes, il en reste
+        # 16 pour les options, dont 12 d'horodatages. Les blocs SACK sont
+        # hors capture : les trois ACK sont indiscernables d'un doublon et la
+        # perte reste invisible. Limite ecrite au README (`capture.sh -s 256`).
+        (fl, sig, _fv), = _flux(_ecrit(tmp_path, "any96", self._perte_sous_any(),
+                                       snaplen=96, linktype=276))
+        assert fl.dup_capture_skipped == 2
+        assert sig.retrans_total == 0

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import struct
 import zlib
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Iterator, Optional
@@ -63,7 +64,7 @@ LINKTYPE_LINUX_SLL2 = 276
 # En dessous de ce delta, deux paquets identiques sont un doublon de capture
 # (le sniffer a vu la meme trame deux fois, classique avec 'tcpdump -i any'
 # sur un bridge), PAS une retransmission ni une reemission. Les confondre
-# fabriquerait de fausses pertes reseau — le pire faux positif possible ici.
+# fabriquerait de fausses pertes reseau : le pire faux positif possible ici.
 # La constante vit ICI parce que les trois etages s'en servent : TCP
 # (flows.py), et UDP et DNS des la lecture (read_capture).
 DUP_CAPTURE_WINDOW_S = 0.0001
@@ -85,11 +86,11 @@ class TcpPkt:
     payload_len: int
     ip_id: int                    # utile pour reperer les doublons de capture
     ws_opt: Optional[int] = None  # option window-scale si presente (SYN/SYNACK)
-    # Empreinte des options TCP brutes. Elle ne sert qu'a une chose : dire si
-    # deux segments sont IDENTIQUES octet pour octet (doublon de capture) ou
-    # seulement semblables. Trois ACK dupliques reels ont meme seq, meme ack,
-    # meme fenetre et meme longueur, mais des blocs SACK differents.
-    opts_crc: int = 0
+    # Empreinte des blocs SACK (voir _empreinte_sack). Elle ne sert qu'a une
+    # chose : separer un doublon de capture de deux ACK dupliques reels, qui
+    # ont meme seq, meme ack, meme fenetre et meme longueur, mais des blocs
+    # SACK differents. 0 = aucun bloc, -1 = options coupees par le snaplen.
+    sack: int = 0
     # Octets applicatifs, conserves UNIQUEMENT pour le port 53. Les garder
     # partout multiplierait par mille l'empreinte memoire d'une grosse capture
     # (un million de segments a 1400 octets), pour un outil qui ne lit
@@ -386,6 +387,41 @@ def _ip_str(raw: bytes) -> str:
     return socket.inet_ntop(socket.AF_INET6, raw)
 
 
+def _empreinte_sack(opts: bytes, annonce: int) -> int:
+    """Empreinte des blocs SACK d'un segment, pour le filtre des doublons.
+
+    0 : le segment n'en porte pas. -1 : le snaplen a coupe les options avant
+    qu'on puisse le dire (ou au milieu des blocs). Sinon, le CRC de l'option
+    SACK lue en entier.
+
+    Seuls les blocs SACK comptent, pas les options entieres : un equipement
+    qui reecrit les horodatages TCP montre la meme trame avec des options
+    differentes sur ses deux interfaces, et une sous-interface VLAN capturee
+    avec `-i any -s 96` coupe les deux copies a quatre octets d'ecart.
+    `annonce` est la longueur d'options declaree par l'en-tete TCP."""
+    pos, n, crc = 0, len(opts), 0
+    while pos < n:
+        kind = opts[pos]
+        if kind == 0:                     # fin de liste
+            return crc
+        if kind == 1:                     # NOP
+            pos += 1
+            continue
+        if pos + 1 >= n:
+            return crc or -1              # longueur d'option coupee
+        taille = opts[pos + 1]
+        if taille < 2:
+            return crc                    # option malformee : on s'arrete la
+        if pos + taille > n:
+            return -1 if (kind == 5 or not crc) else crc
+        if kind == 5:
+            crc = zlib.crc32(opts[pos:pos + taille], crc) or 1
+        pos += taille
+    if n < annonce and not crc:
+        return -1                         # coupe nette entre deux options
+    return crc
+
+
 def _parse_ws_option(tcp: dpkt.tcp.TCP) -> Optional[int]:
     """Option window-scale (kind 3), presente uniquement sur SYN/SYNACK.
 
@@ -465,7 +501,10 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
         reader = _open_reader(f, lang)
         st.linktype = getattr(reader, "datalink", lambda: -1)()
         # Dernier datagramme UDP vu par quadruplet : (instant, empreinte).
-        dernier_udp: dict = {}
+        # Datagrammes UDP des 100 dernieres microsecondes, pour le filtre des
+        # doublons de capture : (heure, quadruplet, identifiant IP, longueur
+        # annoncee, octets captures).
+        recents_udp: deque = deque()
 
         for ts, buf in reader:
             st.total += 1
@@ -526,7 +565,7 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                     win=tcp.win,
                     payload_len=payload_len,
                     ip_id=getattr(ip, "id", 0),
-                    opts_crc=zlib.crc32(bytes(tcp.opts)) if tcp.opts else 0,
+                    sack=_empreinte_sack(bytes(tcp.opts), tcp.off * 4 - 20),
                     ws_opt=_parse_ws_option(tcp) if (tcp.flags & dpkt.tcp.TH_SYN) else None,
                     payload=(bytes(tcp.data)[:MAX_TCP_PAYLOAD_KEPT]
                              if (tcp.sport == 53 or tcp.dport == 53)
@@ -604,20 +643,44 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                 # dizaines de microsecondes, et la copie de la question DNS
                 # etait comptee comme une REEMISSION - une resolution saine
                 # sortait « reponse apres reemission », RESEAU (revue du
-                # 03/12/2026). Un doublon est identique octet pour octet :
-                # meme quadruplet, meme identifiant IP (absent en IPv6, ou
-                # seule la charge decide), memes octets captures, meme
-                # longueur annoncee. Une vraie reemission arrive bien apres
-                # la fenetre et porte un nouvel identifiant IP.
+                # 03/12/2026). Un doublon est le meme datagramme : meme
+                # quadruplet, meme identifiant IP (absent en IPv6), meme
+                # longueur annoncee, meme somme de controle UDP, memes octets.
+                # Une vraie reemission arrive bien apres la fenetre et porte
+                # un nouvel identifiant IP. La somme de controle, toujours
+                # capturee, separe deux datagrammes distincts que le snaplen
+                # a coupes avant leur premiere difference (deux requetes SNMP
+                # a 40 us). Elle ne dit rien quand la carte la calcule a la
+                # place de l'emetteur, sur l'hote meme qui capture.
+                #
+                # Deux pieges du terrain, d'ou la comparaison a TOUS les
+                # datagrammes recents et sur les octets COMMUNS :
+                # - glibc envoie A et AAAA dans le meme sendmmsg : les copies
+                #   arrivent entrelacees (A, AAAA, A', AAAA'), la copie n'est
+                #   pas voisine de son original ;
+                # - une sous-interface VLAN montre la trame sans tag puis avec
+                #   tag : a `-s 96`, les deux copies sont coupees a quatre
+                #   octets d'ecart.
                 cle_dup = (bytes(ip.src), bytes(ip.dst), data.sport, data.dport)
-                empreinte = (getattr(ip, "id", None), charge_len,
-                             zlib.crc32(bytes(data.data or b"")))
-                vu = dernier_udp.get(cle_dup)
-                if (vu is not None and vu[1] == empreinte
-                        and abs(float(ts) - vu[0]) < DUP_CAPTURE_WINDOW_S):
+                ident = (getattr(ip, "id", None), data.sum)
+                octets = bytes(data.data or b"")
+                t_dgram = float(ts)
+                if recents_udp and t_dgram < recents_udp[-1][0] - DUP_CAPTURE_WINDOW_S:
+                    recents_udp.clear()   # capture non triee : on repart de la
+                while recents_udp and t_dgram - recents_udp[0][0] >= DUP_CAPTURE_WINDOW_S:
+                    recents_udp.popleft()
+                doublon = False
+                for t0, cle0, ident0, len0, octets0 in recents_udp:
+                    if (cle0 == cle_dup and ident0 == ident and len0 == charge_len
+                            and abs(t_dgram - t0) < DUP_CAPTURE_WINDOW_S):
+                        commun = min(len(octets0), len(octets))
+                        if octets0[:commun] == octets[:commun]:
+                            doublon = True
+                            break
+                if doublon:
                     st.udp_dup_capture += 1
                     continue
-                dernier_udp[cle_dup] = (float(ts), empreinte)
+                recents_udp.append((t_dgram, cle_dup, ident, charge_len, octets))
                 cap.udp_packets.append(UdpPkt(
                     ts=float(ts), src=_ip_str(ip.src), dst=_ip_str(ip.dst),
                     sport=data.sport, dport=data.dport,
