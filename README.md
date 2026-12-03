@@ -287,11 +287,17 @@ the tool you imagine; real execution describes the one that exists.
   then reports a loss that did not happen. Disable offload on the capture
   interfaces, or treat a NETWORK verdict from `compare` as a lead to confirm.
 - Capture duplicates (the same frame seen twice by `tcpdump -i any` on a
-  bridged host) are dropped when two packets are identical in everything
-  that was read and less than 100 µs apart. Over IPv6, which has no IP
-  identification field, duplicate ACKs without SACK blocks sent within
-  100 µs are indistinguishable from such a duplicate and are dropped too:
-  the loss they report can then go unseen.
+  host with a bridge or a VLAN sub-interface) are dropped when two packets
+  are identical in everything that was read and less than 100 µs apart. Two
+  limits follow. Over IPv6, which has no IP identification field, duplicate
+  ACKs sent within 100 µs differ from such a duplicate only by their SACK
+  blocks: without SACK, or when the snaplen cuts them (`-i any -s 96` with
+  TCP timestamps), they are dropped too and the loss they report can go
+  unseen; `capture.sh -s 256` keeps those blocks. Over UDP, two distinct
+  datagrams of the same length, sent within 100 µs without an IP
+  identification and identical in the captured bytes, are counted once when
+  their checksum does not tell them apart (capture taken on the sending
+  host, checksum computed by the NIC).
 - RTT p95 polluted by delayed ACKs (~40-200 ms): min and p50 are reliable.
   No rule therefore returns a NETWORK verdict on p95 alone. A high p95 is not
   ignored either: a healthy median with a significant tail produces an

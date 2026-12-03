@@ -348,11 +348,18 @@ imagine ; l'execution reelle decrit celui qui existe.
   eu lieu. Desactiver ce decoupage sur les interfaces de capture, ou prendre
   un verdict RESEAU de `compare` comme une piste a confirmer.
 - Les doublons de capture (la meme trame vue deux fois par
-  `tcpdump -i any` sur un hote a pont) sont ecartes quand deux paquets sont
-  identiques dans tout ce qui en a ete lu, a moins de 100 µs d'ecart. En
-  IPv6, qui n'a pas d'identifiant IP, des ACK dupliques sans bloc SACK emis
-  en moins de 100 µs sont indiscernables d'un tel doublon et sont ecartes
-  aussi : la perte qu'ils signalent peut alors passer inapercue.
+  `tcpdump -i any` sur un hote a pont ou a sous-interface VLAN) sont ecartes
+  quand deux paquets sont identiques dans tout ce qui en a ete lu, a moins de
+  100 µs d'ecart. Deux limites en decoulent. En IPv6, qui n'a pas
+  d'identifiant IP, des ACK dupliques emis en moins de 100 µs ne se
+  distinguent d'un tel doublon que par leurs blocs SACK : sans SACK, ou
+  quand le snaplen les coupe (`-i any -s 96` avec les horodatages TCP), ils
+  sont ecartes aussi et la perte qu'ils signalent peut passer inapercue ;
+  `capture.sh -s 256` garde ces blocs. En UDP, deux datagrammes distincts de
+  meme longueur, emis en moins de 100 µs sans identifiant IP et identiques
+  dans les octets captures, ne sont comptes qu'une fois quand leur somme de
+  controle ne les separe pas (capture sur l'hote emetteur, somme calculee
+  par la carte).
 - RTT p95 pollue par les delayed ACK (~40-200 ms) : min et p50 sont fiables.
   Aucune regle ne rend donc un verdict RESEAU sur le seul p95. En revanche un
   p95 eleve n'est pas ignore : une mediane saine avec une queue significative
