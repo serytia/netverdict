@@ -314,6 +314,12 @@ the tool you imagine; real execution describes the one that exists.
   in that case and is no longer flagged on latency. Versions up to 0.9.0
   flagged it by comparing the two directions of the path, which also blamed
   any slow but stable link.
+- A latency plateau carried only by segments sent alone (one segment,
+  nothing else outstanding, acknowledged late) is not flagged: from a single
+  capture point, a path that got slower and a receiver delaying its ACKs
+  produce exactly the same packets. One late acknowledgement covering
+  several segments settles it, and the flow is then reported as NETWORK. A
+  capture taken at the other end settles it too.
 - Client/server direction estimated heuristically if the capture starts
   mid-session (flagged in the report).
 - The host snapshot comes from a single machine (the one where the capture

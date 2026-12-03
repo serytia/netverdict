@@ -376,6 +376,12 @@ imagine ; l'execution reelle decrit celui qui existe.
   60ms 50ms`) est dans ce cas et n'est plus signale en latence. Les versions
   jusqu'a 0.9.0 le signalaient en comparant les deux sens du trajet, ce qui
   accusait aussi tout lien lent mais stable.
+- Un palier de latence porte seulement par des segments envoyes seuls (un
+  segment, rien d'autre en attente, acquitte tard) n'est pas signale : depuis
+  un seul point de capture, un trajet qui s'allonge et un recepteur qui
+  differe ses ACK donnent exactement les memes paquets. Un acquittement
+  tardif couvrant plusieurs segments leve le doute, et le flux sort alors
+  RESEAU. Une capture prise a l'autre extremite tranche aussi.
 - Sens client/serveur estime par heuristique si la capture demarre en pleine
   session (signale dans le rapport).
 - Le snapshot hote vient d'une seule machine (celle ou on a lance la capture).

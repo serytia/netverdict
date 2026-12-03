@@ -358,3 +358,43 @@ def test_une_dispersion_reelle_sur_une_jambe_distante_reste_un_verdict_reseau(tm
     assert s_["rtt_leg"] == "client"
     assert s_["rtt_ms_min"] == pytest.approx(30)
     assert s_["rtt_haut_sur_segment_isole"] is False
+
+
+def _diffusion(plancher_ms, palier_ms, cumulatif_ms):
+    """Un segment par seconde, acquitte seul apres `palier_ms`. Seul le
+    premier acquittement couvre deux segments, apres `cumulatif_ms`."""
+    port = 51402
+    trames = _ouverture(0, port, 0.1, plancher_ms)
+    s = 2001
+    for i, delai in enumerate([cumulatif_ms] + [palier_ms] * 8):
+        t = 1 + i
+        n = 2 if i == 0 else 1
+        for k in range(n):
+            trames.append(_tcp(t + k * .0001, SERVER, CLIENT, 443, port, TH_PUSH | TH_ACK,
+                               seq=s, ack=1001, payload=b"v" * 1000))
+            s += 1000
+        trames.append(_tcp(t + (n - 1) * .0001 + delai / 1000, CLIENT, SERVER, port, 443,
+                           TH_ACK, seq=1001, ack=s))
+    return trames
+
+
+@pytest.mark.parametrize(("plancher", "cumulatif", "regle"), [
+    (0.3, 10.3, "clean"), (30, 40, "clean"), (30, 150, "rtt-degraded")])
+def test_limite_assumee_palier_porte_par_des_segments_isoles(
+        tmp_path, capsys, plancher, cumulatif, regle):
+    # Huit segments envoyes seuls, chacun acquitte 120 ms au-dessus du
+    # plancher. Depuis un seul point de capture, deux lectures : un timer
+    # d'ACK differe chez le recepteur, ou un trajet qui s'est allonge. Les
+    # paquets sont les memes. Le flux n'est donc pas accuse, a 30 ms de
+    # plancher comme a 0,3 ms (ou la 0.9.0 rendait deja ce verdict). Limite
+    # ecrite au README.
+    # Troisieme cas : un seul acquittement tardif couvrant DEUX segments
+    # leve le doute (aucun timer ne s'arme alors), et le verdict est RESEAU.
+    path = _pcap(tmp_path, _diffusion(plancher, plancher + 120, cumulatif))
+    code, (flux,) = _analyse(path, capsys)
+    assert flux["matches"][0]["rule"] == regle
+    assert code == (1 if regle == "rtt-degraded" else 0)
+    s = flux["signals"]
+    assert s["rtt_ms_min"] == pytest.approx(plancher)
+    assert s["rtt_ms_p50"] == pytest.approx(plancher + 120)
+    assert s["rtt_haut_sur_segment_isole"] is (regle == "clean")
