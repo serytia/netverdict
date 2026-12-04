@@ -275,7 +275,11 @@ Deux etages strictement separes, comme decodeurs/regles dans Wazuh :
    Chaque seuil est commente avec sa justification.
 
 Ajouter ses propres regles : `netverdict analyze ... --rules mes_regles.yaml`
-(meme format que `netverdict/rules/builtin.yaml`).
+(meme format que `netverdict/rules/builtin.yaml`). Le verdict d'un flux est
+celui de la regle de plus haute priorite qui s'applique (50 par defaut) ; a
+priorite egale, les regles integrees passent d'abord. « Transport sain » est
+a la priorite 10 : pour passer devant lui, une regle personnelle doit avoir
+11 ou plus.
 
 ## Plateformes
 
@@ -292,7 +296,7 @@ un avec les extras installes, un sur le paquet construit.
 
 ## Statut de validation
 
-- **Valide** : 553 tests automatises, verts sur Linux, Windows et macOS
+- **Valide** : 772 tests automatises, verts sur Linux, Windows et macOS
   (Python 3.11 a 3.13) et sous fuseau decale.
 - **Valide au kernel** : 8 scenarios de panne reproduits par un vrai noyau
   Linux (netem, iptables, vraies sockets — `lab/`), plus la jointure auditd
@@ -375,7 +379,89 @@ imagine ; l'execution reelle decrit celui qui existe.
   scenario `jitter` du laboratoire (8 requetes HTTP courtes sous `netem delay
   60ms 50ms`) est dans ce cas et n'est plus signale en latence. Les versions
   jusqu'a 0.9.0 le signalaient en comparant les deux sens du trajet, ce qui
-  accusait aussi tout lien lent mais stable.
+  accusait aussi tout lien lent mais stable. Le seul signal que cette
+  capture garde est un renvoi sur un de ses huit flux, que le client declare
+  avoir recu en double (DSACK) : ce flux sort AMBIGU, et la capture en code
+  1. C'est pour lui que la tolerance du point suivant a un plancher.
+- Un renvoi que le pair declare avoir recu en double (DSACK, RFC 2883) reste
+  compte comme une retransmission, mais il est aussi compte a part
+  (`retrans_inutiles`) et le rapport le dit. Deux effets. Les trois verdicts
+  de perte (`retrans-heavy`, `perte-rafale-unique`, `perte-sans-reprise`) et
+  l'alerte de repli affichent combien de leurs renvois sont dans ce cas :
+  proche du total, c'est la signature d'accuses qui tardent ou se perdent sur
+  le chemin de retour, ou d'un chemin qui desordonne ou duplique, plutot que
+  d'un lien qui perd dans le sens du renvoi. Et un flux dont le SEUL renvoi
+  de donnees est dans ce cas reste un transport sain, avec une preuve qui le
+  dit : sur un echange court, ce seul renvoi depassait le seuil de 1 % et
+  faisait sortir un flux sain en alerte (banc du 03/12/2026 : 15 captures
+  saines sur 486, soit 5 prises d'echanges de 62 segments, gardees chacune
+  sous trois formes). C'est une tolerance, pas une preuve. Un DSACK etablit
+  que le pair a recu ces octets deux fois, pas que l'original etait arrive a
+  temps : un accuse en retard, un accuse perdu sur le retour, un paquet
+  double par le reseau, et une perte reparee par un renvoi que le reseau
+  double, donnent le meme DSACK, et une capture ne les separe pas. La
+  tolerance a donc trois bornes.
+  - Un seul renvoi : a partir de deux, le flux est juge comme avant.
+  - Aucun autre signe dans le flux. D'abord, aucun autre paquet reemis : un
+    SYN ou un SYN/ACK repete, un FIN seul reemis, une sonde de maintien ou
+    de fenetre, un dernier octet repete, des octets qui repassent a moins de
+    3 ms (copie rapide ou desordre de capture, que rien ne separe) et un
+    segment qui en recouvre un autre ne sont pas comptes comme des
+    retransmissions. Ils sont comptes a part (`renvois_hors_compte`), et un
+    seul retire la tolerance : sans cette borne, un chemin mort ou un pair
+    disparu ressortait sain des qu'il portait en plus un renvoi declare recu
+    en double. Ensuite, aucun cote n'a reclame par trois accuses identiques
+    de suite : une telle rafale dit qu'un segment n'est pas arrive a sa
+    place, perte ou desordre.
+  - Au moins 20 segments de donnees. En dessous, ce renvoi peut etre le seul
+    temoin d'un chemin qui retarde : le scenario `jitter` ci-dessus tient en
+    flux de 4 segments. 20 est un plancher choisi, pas mesure : rien n'a ete
+    mesure entre ces 4 segments et les 62 des echanges du banc.
+
+  Trois limites de lecture. A `-s 96`, le bloc DSACK d'un paquet IPv6 qui
+  porte aussi l'horodatage est coupe et n'est pas vu (`capture.sh -s 256` le
+  garde). Seuls les 256 derniers renvois de chaque sens sont rapproches d'un
+  DSACK. Et `renvois_hors_compte` ne sert qu'a borner cette tolerance : un
+  flux SANS retransmission comptee dont le SYN s'est perdu, dont le FIN n'est
+  jamais acquitte ou dont le pair ne repond plus aux sondes sort toujours
+  « transport sain ». Cet angle mort est anterieur a cette version et n'y est
+  pas corrige.
+- Un envoi du client que le serveur acquitte et auquel il ne repond pas n'est
+  PAS une alerte. Le flux sort « Transport sain ; le dernier envoi du client
+  est reste sans reponse », code de sortie 0, avec la duree de l'attente et ce
+  qui l'a bornee (fin de la capture, fermeture par le client ou par le
+  serveur). Le rapport console l'affiche avec sa preuve au lieu de le fondre
+  dans la ligne des conversations saines. Dans une capture, une application
+  muette, un long-poll en cours et un message qui n'attend pas de reponse ont
+  la meme forme : sur deux ecoutes de serveurs en service, 24 flux sur 217
+  finissaient sur un envoi acquitte, reste au moins 500 ms sans reponse quand
+  la capture s'est arretee. La ligne apparait a partir de 500 ms, le seuil
+  au-dela duquel une reponse arrivee est deja dite lente. Ses limites :
+  - L'attente se mesure jusqu'au dernier paquet de la capture. Si rien n'y
+    suit l'acquittement (capture filtree sur le seul flux, ou interface ou
+    ce flux est seul), elle se reduit au delai de cet acquittement : la
+    ligne n'apparait pas, sauf si cet accuse a lui-meme tarde 500 ms ou
+    plus, et le flux sort « transport sain » comme avant. Sur le banc du
+    03/12/2026, la ligne apparait dans 6 des 11 captures d'une application
+    muette ; les 5 autres sont dans ce cas.
+  - Un flux dont l'ouverture n'est pas dans la capture ne recoit pas cette
+    ligne (22 des 24 flux ci-dessus).
+  - Prise du cote du client, la capture ne dit pas si une reponse est partie
+    du serveur et s'est perdue en route.
+  - Toute donnee du serveur ferme l'attente : de deux requetes enchainees
+    dont seule la premiere recoit sa reponse, la seconde n'est pas signalee.
+  - La fermeture par le client borne l'attente : une requete suivie aussitot
+    de son FIN (demi-fermeture) n'est pas signalee, meme si le serveur
+    devait encore repondre. Un envoi emis apres la fermeture du serveur (FIN
+    ou RST) n'ouvre pas d'attente.
+  - L'attente part de l'envoi, pas de son acquittement : si c'est l'accuse
+    qui a tarde, la duree affichee le contient, et la preuve donne ce delai.
+  - Deux captures recollees en un fichier : le trou entre elles est compte
+    comme une attente.
+  - Une sonde de maintien d'un octet, emise par un client qui n'a encore
+    envoye aucune donnee, est prise pour un envoi : la ligne peut alors
+    apparaitre avec « 1 octets en tout ». Ce defaut de lecture est anterieur
+    a cette version.
 - Un palier de latence porte seulement par des segments envoyes seuls (un
   segment, rien d'autre en attente, acquitte tard) n'est pas signale : depuis
   un seul point de capture, un trajet qui s'allonge et un recepteur qui

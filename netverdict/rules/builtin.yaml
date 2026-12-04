@@ -442,6 +442,7 @@ rules:
       # 1532 paquets (8,2 %) » ne tenait pas l'arithmetique (73/1532 = 4,8 %).
       - "{retrans_total} retransmissions sur {retrans_base} segments de donnees ({retrans_rate:.1%}) en {retrans_events} episodes — c2s: {retrans_c2s}, s2c: {retrans_s2c}"
       - "Rafales de dup-ACK : client {dup_ack_bursts_from_client}, serveur {dup_ack_bursts_from_server} ; renvois portant des octets deja acquittes : {retrans_deja_acquittees}"
+      - "Renvois que le pair a declares recus en double (DSACK) : {retrans_inutiles} sur {retrans_total} ; pour ceux-la le pair a recu les octets deux fois"
     remediation: |
       Il y a des renvois repetes sur cette conversation. Causes classiques par
       ordre de frequence :
@@ -459,10 +460,20 @@ rules:
       livre. Si ce nombre est proche du total, ne pas chercher sur le chemin
       aller — regarder le chemin de RETOUR (acquittements perdus, routage
       asymetrique) ou un RTO trop court chez l'emetteur apres un pic de latence.
+
+      ET SI LE PAIR DIT QU'IL AVAIT DEJA CES OCTETS ? La troisieme ligne de
+      preuve compte les renvois que le recepteur a lui-meme declares recus en
+      double. Si ce nombre est proche du total, les donnees ARRIVENT dans le
+      sens du renvoi : ce sont les accuses qui tardent ou se perdent sur le
+      chemin de RETOUR, ou le chemin qui desordonne, duplique ou retarde par
+      a-coups. Chercher alors du cote du retour, d'une repartition de charge
+      par paquet, d'un lien radio ou d'un equipement qui duplique, plutot
+      qu'un lien sature dans le sens du renvoi.
     title_en: "Significant packet loss on the path"
     evidence_en:
       - "{retrans_total} retransmissions out of {retrans_base} data segments ({retrans_rate:.1%}) in {retrans_events} episodes — c2s: {retrans_c2s}, s2c: {retrans_s2c}"
       - "Dup-ACK bursts: client {dup_ack_bursts_from_client}, server {dup_ack_bursts_from_server}; resends carrying already-acknowledged bytes: {retrans_deja_acquittees}"
+      - "Resends the peer reported as duplicates (DSACK): {retrans_inutiles} of {retrans_total}; for those the peer received the bytes twice"
     remediation_en: |
       There are repeated resends on this conversation. Usual causes, most
       frequent first:
@@ -480,6 +491,15 @@ rules:
       path delivered. If that number is close to the total, do not look at the
       forward path — look at the RETURN path (lost acknowledgements, asymmetric
       routing) or at a too-short RTO on the sender after a latency spike.
+
+      AND IF THE PEER SAYS IT ALREADY HAD THOSE BYTES? The third evidence line
+      counts the resends the receiver itself reported as duplicates. If that
+      number is close to the total, the data DOES ARRIVE in the direction of
+      the resend: the acknowledgements are late or lost on the RETURN path,
+      or the path is reordering, duplicating or delaying packets in bursts.
+      Look at the return path, per-packet load balancing, a radio link or a
+      duplicating device rather than for a saturated link in the direction of
+      the resend.
 
   # Le chemin MORT. Ni retrans-heavy (qui annonce un taux sur une session qui
   # travaille) ni perte-rafale-unique (qui dit « la session s'en est remise »)
@@ -519,6 +539,7 @@ rules:
     evidence:
       - "Le meme segment renvoye {retrans_meme_segment_max} fois sur {retrans_meme_segment_span_s:.1f} s, jamais acquitte — {retrans_total} renvois au total, {retrans_base} segments de donnees, cloture: {closed_by}"
       - "Aucune reprise dans la capture : apres le dernier renvoi, {server} n'a plus acquitte un seul octet de {client}"
+      - "Renvois que le pair a declares recus en double (DSACK) : {retrans_inutiles} sur {retrans_total} ; pour ceux-la le pair a recu les octets deux fois"
     remediation: |
       CE QUE MONTRE LA CAPTURE : l'emetteur a reemis le meme segment en
       doublant son delai a chaque fois (backoff RTO) et n'a JAMAIS recu
@@ -545,6 +566,7 @@ rules:
     evidence_en:
       - "The same segment resent {retrans_meme_segment_max} times over {retrans_meme_segment_span_s:.1f} s, never acknowledged — {retrans_total} resends in total, {retrans_base} data segments, close: {closed_by}"
       - "No recovery anywhere in the capture: after the last resend, {server} did not acknowledge a single further byte from {client}"
+      - "Resends the peer reported as duplicates (DSACK): {retrans_inutiles} of {retrans_total}; for those the peer received the bytes twice"
     remediation_en: |
       WHAT THE CAPTURE SHOWS: the sender re-sent the same segment, doubling its
       delay each time (RTO backoff), and NEVER got an acknowledgement. The
@@ -752,11 +774,18 @@ rules:
       # montre. Sans elle, la meme phrase s'imprimait sur des chemins morts.
       - "Reprise constatee apres le dernier renvoi, c'est-a-dire de nouveaux octets acquittes par le pair : {reprise_apres_perte}"
       - "Rafales de dup-ACK : client {dup_ack_bursts_from_client}, serveur {dup_ack_bursts_from_server}"
+      - "Renvois que le pair a declares recus en double (DSACK) : {retrans_inutiles} sur {retrans_total} ; pour ceux-la le pair a recu les octets deux fois"
     remediation: |
       LE FAIT : a un instant, {retrans_total} segments en vol n'ont pas ete
       acquittes et sont repartis ensemble. Cela arrive pour de bonnes raisons —
       une file qui deborde le temps d'une rafale, un basculement de trunk ou de
       firewall, un roaming Wi-Fi, une reconvergence de routage.
+
+      SI LA LIGNE DSACK ci-dessus couvre tous ces renvois ou presque, lire
+      autrement : le pair a recu ces octets deux fois. Lecture la plus
+      courante : les originaux etaient arrives, et ce sont eux ou leurs
+      accuses qui ont tarde (pic de latence, chemin retour), pas une file qui
+      les a jetes a l'aller. Chercher alors un retard, pas une perte.
 
       LA SESSION S'EN EST-ELLE REMISE ? La ligne de preuve « Reprise constatee »
       ci-dessus repond, et c'est une mesure, pas une hypothese : le pair a-t-il
@@ -786,11 +815,18 @@ rules:
       - "{retrans_total} segments resent, all within a SINGLE episode ({retrans_events}) — {client}:{cport} -> {server}:{sport}, {retrans_base} data segments in total, close: {closed_by}"
       - "Recovery observed after the last resend, meaning new bytes acknowledged by the peer: {reprise_apres_perte}"
       - "Dup-ACK bursts: client {dup_ack_bursts_from_client}, server {dup_ack_bursts_from_server}"
+      - "Resends the peer reported as duplicates (DSACK): {retrans_inutiles} of {retrans_total}; for those the peer received the bytes twice"
     remediation_en: |
       THE FACT: at one instant, {retrans_total} in-flight segments were not
       acknowledged and were resent together. That happens for good reasons — a
       queue overflowing for the length of a burst, a trunk or firewall
       failover, Wi-Fi roaming, a routing reconvergence.
+
+      IF THE DSACK LINE above covers all or nearly all of these resends, read
+      it differently: the peer received those bytes twice. The most common
+      reading: the originals had arrived, and they or their acknowledgements
+      were late (latency spike, return path), rather than a queue dropping
+      them on the way out. Look for a delay then, not a loss.
 
       DID THE SESSION RECOVER? The "Recovery observed" evidence line above
       answers that, and it is a measurement, not an assumption: did the peer
@@ -1088,6 +1124,165 @@ rules:
       If ANOTHER flow in this capture freezes on large transfers without
       receiving this ICMP, that is exactly the scenario described above.
 
+  # ------------------------------------------------- envoi reste sans reponse
+  # Le transport est sain ET le dernier envoi du client n'a recu aucune
+  # reponse. Avant cette regle, le flux sortait par `clean` : « le probleme
+  # n'est pas dans cette conversation », devant une application qui ne
+  # repondait pas (banc du 03/12/2026 : onze prises sur onze ; la regle
+  # parle dans six, les cinq autres s'arretent juste apres l'acquittement :
+  # l'attente mesuree y reste sous le seuil).
+  #
+  # POURQUOI RAS ET PAS UNE ALERTE. Mesure sur deux ecoutes de serveurs reels :
+  # 24 flux sur 217 finissent sur un envoi du client acquitte, reste au moins
+  # 500 ms sans reponse quand la capture s'arrete : un long-poll en cours, un
+  # message de maintien de session, un collecteur qui n'attend pas de
+  # reponse. (22 de ces 24 flux ont commence avant la capture : la regle, qui
+  # exige l'ouverture, n'en dit rien.) Dans une capture, rien ne separe ces
+  # cas d'une application muette : une ABSENCE ne designe personne. La regle
+  # dit donc le fait, donne les trois lectures, et laisse le code de sortie
+  # a 0.
+  #
+  # Seuil de 500 ms : celui a partir duquel une reponse ARRIVEE est deja
+  # dite lente (slow-app-proven, et la condition `ttfb_ms_p95 < 500` de
+  # `clean`). Une reponse attendue depuis plus longtemps que cela ne peut
+  # plus etre rapide : `clean` n'a plus a dire « rien a signaler ». Mesure
+  # du 04/12/2026 : sur les 720 flux des essais du banc, aucune attente ne
+  # tombe entre 500 et 3900 ms (les essais ne departagent donc pas les seuils
+  # de cette plage) ; sur les deux ecoutes, 5 des 24 attentes y tombent.
+  #
+  # Les conditions sont celles de `clean`, plus l'attente : cette regle ne
+  # doit JAMAIS s'appliquer a un flux que `clean` refuse, sinon elle
+  # prendrait la place de l'alerte de repli sur un flux abime.
+  - id: envoi-sans-reponse
+    verdict: RAS
+    # MEME priorite que `clean`, qu'elle remplace (leurs conditions s'excluent
+    # par le `unless` de `clean`). Plus haut, elle passerait devant une regle
+    # d'utilisateur chargee par --rules juste au-dessus du transport sain, et
+    # une alerte applicative deviendrait un RAS (relecture du 04/12/2026).
+    priority: 10
+    confidence: moyenne
+    # Sans cela le fait resterait dans la ligne « N conversations au transport
+    # sain » du rapport console, et seul le JSON le dirait.
+    notice: true
+    title: "Transport sain ; le dernier envoi du client est reste sans reponse"
+    when:
+      all:
+        - "handshake_complete == true"
+        # Moins de 1 % de renvois, OU un seul renvoi de donnees que le pair a
+        # declare avoir recu en double (DSACK). Sur un echange court, ce seul
+        # renvoi depasse 1 % et sortait un flux sain du transport sain (banc
+        # du 03/12/2026 : echanges de 62 segments). C'est une TOLERANCE, pas
+        # une preuve : le DSACK dit que le pair a eu ces octets deux fois, il
+        # ne dit pas si l'original, ou son accuse, s'etait perdu. Elle est
+        # bornee trois fois (relectures du 04/12/2026,
+        # signals.FlowSignals.retrans_inutiles et renvois_hors_compte) :
+        #   - a UN renvoi : a partir de deux, rien ne change, le taux juge ;
+        #   - a un flux qui ne montre AUCUN autre paquet reemis (SYN, FIN,
+        #     sonde, copie rapprochee), sinon un chemin mort ou un pair
+        #     disparu ressortait sain des qu'il portait un tel renvoi ; et
+        #     ou aucun cote n'a reclame par trois accuses identiques : une
+        #     telle rafale dit qu'un segment n'est pas arrive a sa place,
+        #     perte ou desordre, et ce n'est plus le renvoi de queue isole
+        #     que le banc a mesure ;
+        #   - a un flux d'au moins 20 segments de donnees. En dessous, ce
+        #     renvoi peut etre le seul temoin d'un chemin qui retarde : la
+        #     latence n'y a presque aucune mesure. Le scenario `jitter` du
+        #     lab, pris sous gigue injectee, tient en flux de 4 segments, et
+        #     son seul signal est un tel renvoi : il doit rester une alerte.
+        #     20 est un plancher CHOISI, pas mesure : rien n'a ete mesure
+        #     entre les 4 segments du lab et les 62 du banc.
+        - any:
+            - "retrans_rate < 0.01"
+            - all:
+                - "retrans_total == 1"
+                - "retrans_inutiles == 1"
+                - "renvois_hors_compte == 0"
+                - "dup_ack_bursts_from_client == 0"
+                - "dup_ack_bursts_from_server == 0"
+                - "retrans_base >= 20"
+        - "zw_from_client == 0"
+        - "zw_from_server == 0"
+        - "rst_midstream == false"
+        - any:
+            - "exchanges == 0"
+            - "ttfb_ms_p95 < 500"
+        - any:
+            - "rtt_ms_p95 < 20"
+            - "rtt_ratio_p95_p50 < 2"
+        - "envoi_sans_reponse_ms >= 500"
+    evidence:
+      # « en tout » : plusieurs segments du client sans donnee du serveur entre
+      # eux font UN envoi, et l'attente part du dernier.
+      - "Dernier envoi du client : {envoi_sans_reponse_octets} octets en tout, acquittes par {server} {envoi_sans_reponse_ack_ms:.1f} ms apres son dernier segment ; aucune donnee en retour dans les {envoi_sans_reponse_ms:.0f} ms qui ont suivi ce segment (attente bornee par : {envoi_sans_reponse_fin})"
+      - "Avant cela sur ce flux : {echanges_context}"
+      - "Handshake {handshake_rtt_ms:.1f} ms, {pkts_total} pqts, pertes {retrans_rate:.2%}{dsack_context}"
+    remediation: |
+      Le reseau a livre cet envoi : {server} l'a acquitte. Ce que la capture ne
+      dit pas, c'est si une reponse etait attendue. Trois lectures, a trancher
+      par ce que vous savez du service {server}:{sport} :
+      1. Le service devait repondre vite : chercher d'abord du cote de
+         l'APPLICATION (journaux au meme instant, file d'attente, pool de
+         connexions, dependance en aval). Ce que cette capture montre, c'est
+         qu'aucune donnee n'est PASSEE PAR CE POINT de capture : si elle est
+         prise du cote du client, une reponse partie du serveur et perdue en
+         route donne les memes paquets. Une capture du cote du serveur, ou
+         ses journaux, disent s'il a repondu.
+      2. Attente longue voulue (long-poll, flux d'evenements, IDLE,
+         abonnement) : rien d'anormal, la reponse viendra quand le serveur
+         aura quelque chose a dire.
+      3. Message qui n'attend pas de reponse (collecteur de journaux ou de
+         metriques, message de controle ou de maintien de session) : rien
+         d'anormal.
+
+      CETTE LIGNE N'EST PAS UNE ALERTE et ne change pas le code de sortie :
+      dans une capture, un long-poll sain a exactement cette forme.
+
+      « Attente bornee par » dit ce qui a mis fin a la mesure : « capture »
+      (elle s'arrete alors que l'attente durait encore), « client » ou
+      « server » (celui qui a ferme la connexion le premier).
+
+      POUR QUE L'ATTENTE SOIT MESURABLE, la capture doit contenir des paquets
+      posterieurs a l'envoi : elle se mesure jusqu'au dernier paquet capture.
+      Une capture filtree sur ce seul flux, ou prise sur une interface ou
+      rien d'autre ne passe, s'arrete en general a l'acquittement : l'attente
+      mesuree s'y reduit au delai de cet acquittement, presque toujours sous
+      le seuil, et cette ligne n'apparait pas.
+    title_en: "Healthy transport; the client's last send got no reply"
+    evidence_en:
+      - "Client's last send: {envoi_sans_reponse_octets} bytes in all, acknowledged by {server} {envoi_sans_reponse_ack_ms:.1f} ms after its last segment; no data back in the {envoi_sans_reponse_ms:.0f} ms that followed that segment (wait bounded by: {envoi_sans_reponse_fin})"
+      - "Before that on this flow: {echanges_context}"
+      - "Handshake {handshake_rtt_ms:.1f} ms, {pkts_total} pkts, loss {retrans_rate:.2%}{dsack_context}"
+    remediation_en: |
+      The network delivered this send: {server} acknowledged it. What the
+      capture does not say is whether a reply was expected. Three readings, to
+      be settled by what you know about the service {server}:{sport}:
+      1. The service was supposed to answer quickly: look on the
+         APPLICATION side first (logs at the same timestamp, request queue,
+         connection pool, downstream dependency). What this capture shows is
+         that no data WENT THROUGH THIS capture point: if it was taken on the
+         client side, a reply that left the server and got lost on the way
+         produces the same packets. A capture on the server side, or its
+         logs, tell whether it answered.
+      2. A deliberate long wait (long-poll, event stream, IDLE, subscription):
+         nothing abnormal, the reply will come when the server has something
+         to say.
+      3. A message that expects no reply (log or metrics collector, control or
+         keep-alive message): nothing abnormal.
+
+      THIS LINE IS NOT AN ALERT and does not change the exit code: in a
+      capture, a healthy long-poll looks exactly like this.
+
+      "Wait bounded by" says what ended the measurement: "capture" (it stops
+      while the wait was still running), "client" or "server" (whichever
+      closed the connection first).
+
+      FOR THE WAIT TO BE MEASURABLE, the capture must hold packets later than
+      the send: the wait is measured up to the last captured packet. A
+      capture filtered on this single flow, or taken on an interface where
+      nothing else passes, usually stops at the acknowledgement: the measured
+      wait is then just that acknowledgement's delay, nearly always below the
+      threshold, and this line does not appear.
+
   - id: clean
     verdict: RAS
     priority: 10
@@ -1096,7 +1291,38 @@ rules:
     when:
       all:
         - "handshake_complete == true"
-        - "retrans_rate < 0.01"
+        # Moins de 1 % de renvois, OU un seul renvoi de donnees que le pair a
+        # declare avoir recu en double (DSACK). Sur un echange court, ce seul
+        # renvoi depasse 1 % et sortait un flux sain du transport sain (banc
+        # du 03/12/2026 : echanges de 62 segments). C'est une TOLERANCE, pas
+        # une preuve : le DSACK dit que le pair a eu ces octets deux fois, il
+        # ne dit pas si l'original, ou son accuse, s'etait perdu. Elle est
+        # bornee trois fois (relectures du 04/12/2026,
+        # signals.FlowSignals.retrans_inutiles et renvois_hors_compte) :
+        #   - a UN renvoi : a partir de deux, rien ne change, le taux juge ;
+        #   - a un flux qui ne montre AUCUN autre paquet reemis (SYN, FIN,
+        #     sonde, copie rapprochee), sinon un chemin mort ou un pair
+        #     disparu ressortait sain des qu'il portait un tel renvoi ; et
+        #     ou aucun cote n'a reclame par trois accuses identiques : une
+        #     telle rafale dit qu'un segment n'est pas arrive a sa place,
+        #     perte ou desordre, et ce n'est plus le renvoi de queue isole
+        #     que le banc a mesure ;
+        #   - a un flux d'au moins 20 segments de donnees. En dessous, ce
+        #     renvoi peut etre le seul temoin d'un chemin qui retarde : la
+        #     latence n'y a presque aucune mesure. Le scenario `jitter` du
+        #     lab, pris sous gigue injectee, tient en flux de 4 segments, et
+        #     son seul signal est un tel renvoi : il doit rester une alerte.
+        #     20 est un plancher CHOISI, pas mesure : rien n'a ete mesure
+        #     entre les 4 segments du lab et les 62 du banc.
+        - any:
+            - "retrans_rate < 0.01"
+            - all:
+                - "retrans_total == 1"
+                - "retrans_inutiles == 1"
+                - "renvois_hors_compte == 0"
+                - "dup_ack_bursts_from_client == 0"
+                - "dup_ack_bursts_from_server == 0"
+                - "retrans_base >= 20"
         - "zw_from_client == 0"
         - "zw_from_server == 0"
         - "rst_midstream == false"
@@ -1116,8 +1342,13 @@ rules:
         - any:
             - "rtt_ms_p95 < 20"
             - "rtt_ratio_p95_p50 < 2"
+    # Un envoi du client attend encore sa reponse : ce n'est plus cette regle
+    # qui parle mais envoi-sans-reponse, qui a les MEMES conditions plus
+    # celle-ci (tests/test_corrections_du_banc.py verifie qu'elles le restent).
+    unless:
+      - "envoi_sans_reponse_ms >= 500"
     evidence:
-      - "Handshake {handshake_rtt_ms:.1f} ms, {pkts_total} pqts, pertes {retrans_rate:.2%}, TTFB p95 {ttfb_ms_p95:.0f} ms"
+      - "Handshake {handshake_rtt_ms:.1f} ms, {pkts_total} pqts, pertes {retrans_rate:.2%}, TTFB p95 {ttfb_ms_p95:.0f} ms{dsack_context}"
     remediation: |
       Rien d'anormal au niveau transport sur ce flux. Si l'utilisateur se
       plaint quand meme : le probleme est au-dessus de TCP (erreurs HTTP
@@ -1126,7 +1357,7 @@ rules:
       les autres conversations de la capture.
     title_en: "Healthy transport: the problem is not in this network conversation"
     evidence_en:
-      - "Handshake {handshake_rtt_ms:.1f} ms, {pkts_total} pkts, loss {retrans_rate:.2%}, TTFB p95 {ttfb_ms_p95:.0f} ms"
+      - "Handshake {handshake_rtt_ms:.1f} ms, {pkts_total} pkts, loss {retrans_rate:.2%}, TTFB p95 {ttfb_ms_p95:.0f} ms{dsack_context}"
     remediation_en: |
       Nothing abnormal at transport level on this flow. If the user is still
       complaining, the problem is above TCP (application-level HTTP errors,

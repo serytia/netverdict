@@ -91,6 +91,12 @@ class TcpPkt:
     # ont meme seq, meme ack, meme fenetre et meme longueur, mais des blocs
     # SACK differents. 0 = aucun bloc, -1 = options coupees par le snaplen.
     sack: int = 0
+    # Octets que l'emetteur de ce segment declare avoir recus EN DOUBLE
+    # (DSACK, RFC 2883), sous la forme (debut, fin) en numeros de sequence du
+    # pair ; None quand il n'en declare pas, ou quand le snaplen a coupe le
+    # bloc. C'est le seul temoignage du recepteur sur une retransmission : ces
+    # octets lui sont parvenus deux fois (voir FlowSignals.retrans_inutiles).
+    dsack: Optional[tuple[int, int]] = None
     # Octets applicatifs, conserves UNIQUEMENT pour le port 53. Les garder
     # partout multiplierait par mille l'empreinte memoire d'une grosse capture
     # (un million de segments a 1400 octets), pour un outil qui ne lit
@@ -422,6 +428,70 @@ def _empreinte_sack(opts: bytes, annonce: int) -> int:
     return crc
 
 
+def _avant_ou_egal(a: int, b: int) -> bool:
+    """a <= b en arithmetique de numeros de sequence (modulo 2^32)."""
+    return ((b - a) & 0xFFFFFFFF) < 0x80000000
+
+
+def _bloc_dsack(opts: bytes, ack: int,
+                complet: bool = True) -> Optional[tuple[int, int]]:
+    """Le bloc DSACK d'un segment, ou None.
+
+    RFC 2883 : quand le recepteur recoit des octets qu'il avait deja, il le dit
+    dans le PREMIER bloc de son option SACK. Ce bloc se reconnait de deux
+    facons : il se trouve sous l'acquittement cumule du segment (les octets
+    etaient deja acquittes), ou il est contenu dans le deuxieme bloc (les
+    octets etaient deja signales recus au-dessus d'un trou).
+
+    On ne rend le bloc que s'il a ete lu EN ENTIER. A 96 octets de capture,
+    le bloc d'un segment IPv6 qui porte aussi l'horodatage est coupe : la
+    fonction rend alors None, et ce DSACK n'est pas vu.
+
+    `complet` : l'en-tete TCP est-il entier dans la capture ? Si oui, une
+    option SACK qui deborde de l'en-tete est MALFORMEE et ne dit rien. Si
+    non, c'est la capture qui l'a coupee : le premier bloc se lit s'il est
+    entier. Dans les deux cas l'option doit annoncer un a quatre blocs de
+    huit octets, et le bloc doit etre un intervalle a l'endroit."""
+    pos, n = 0, len(opts)
+    while pos < n:
+        kind = opts[pos]
+        if kind == 0:
+            return None
+        if kind == 1:
+            pos += 1
+            continue
+        if pos + 1 >= n:
+            return None
+        taille = opts[pos + 1]
+        if taille < 2:
+            return None
+        if kind == 5:
+            if taille not in (10, 18, 26, 34):
+                return None
+            if complet and pos + taille > n:
+                return None
+            corps = opts[pos + 2:pos + taille]
+            if len(corps) < 8:
+                return None
+            debut, fin = struct.unpack(">II", corps[:8])
+            if debut == fin or not _avant_ou_egal(debut, fin):
+                return None
+            if _avant_ou_egal(fin, ack):
+                return (debut, fin)
+            if len(corps) >= 16:
+                debut2, fin2 = struct.unpack(">II", corps[8:16])
+                # Le second bloc doit lui-meme etre a l'endroit : sur 32 bits
+                # qui rebouclent, un bloc a l'envers « contient » n'importe
+                # quoi (relecture du 04/12/2026).
+                if (debut2 != fin2 and _avant_ou_egal(debut2, fin2)
+                        and _avant_ou_egal(debut2, debut)
+                        and _avant_ou_egal(fin, fin2)):
+                    return (debut, fin)
+            return None
+        pos += taille
+    return None
+
+
 def _parse_ws_option(tcp: dpkt.tcp.TCP) -> Optional[int]:
     """Option window-scale (kind 3), presente uniquement sur SYN/SYNACK.
 
@@ -553,6 +623,7 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                 except Exception:
                     payload_len = len(tcp.data) if isinstance(tcp.data, bytes) \
                         else len(bytes(tcp.data))
+                opts = bytes(tcp.opts)
                 cap.tcp_packets.append(TcpPkt(
                     ts=float(ts),
                     src=_ip_str(ip.src),
@@ -565,7 +636,10 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                     win=tcp.win,
                     payload_len=payload_len,
                     ip_id=getattr(ip, "id", 0),
-                    sack=_empreinte_sack(bytes(tcp.opts), tcp.off * 4 - 20),
+                    sack=_empreinte_sack(opts, tcp.off * 4 - 20),
+                    dsack=(_bloc_dsack(opts, tcp.ack,
+                                       len(opts) >= tcp.off * 4 - 20)
+                           if (tcp.flags & dpkt.tcp.TH_ACK) and opts else None),
                     ws_opt=_parse_ws_option(tcp) if (tcp.flags & dpkt.tcp.TH_SYN) else None,
                     payload=(bytes(tcp.data)[:MAX_TCP_PAYLOAD_KEPT]
                              if (tcp.sport == 53 or tcp.dport == 53)

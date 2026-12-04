@@ -102,6 +102,26 @@ STRINGS: dict[str, dict[str, str]] = {
         "fr": " ({n} mesures exclues pour ACK avec donnees ou FIN dans ce flux)",
         "en": " ({n} samples excluded for ACKs carrying data or FIN in this flow)",
     },
+    "retrans.dsack.seul": {
+        "fr": " ; ce taux tient a 1 seul renvoi de donnees, que le pair a declare avoir recu en double (DSACK), et la capture ne montre aucun autre paquet reemis (SYN, FIN, sonde, copie rapprochee) : tolere. Elle ne dit pas si l'original, ou son accuse, s'etait perdu",
+        "en": " ; that rate comes from a single data resend, which the peer reported as received twice (DSACK), and the capture shows no other re-sent packet (SYN, FIN, probe, close copy): tolerated. It does not say whether the original, or its acknowledgement, was lost",
+    },
+    "retrans.hors_compte": {
+        "fr": " ; autres paquets reemis, hors de ce compte (SYN, FIN, sondes, copies rapprochees) : {n}",
+        "en": " ; other re-sent packets, outside that count (SYN, FIN, probes, close copies): {n}",
+    },
+    "echanges.repondus": {
+        "fr": "{n} echange(s) repondu(s), reponse la plus lente {ms} ms",
+        "en": "{n} answered exchange(s), slowest response {ms} ms",
+    },
+    "echanges.aucun": {
+        "fr": "aucun echange repondu",
+        "en": "no answered exchange",
+    },
+    "retrans.dsack": {
+        "fr": " ; renvois que le pair a declares recus en double (DSACK) : {n} sur {total}",
+        "en": " ; resends the peer reported as received twice (DSACK): {n} of {total}",
+    },
 
     # ------------------------------------------------------------- report.py
     "report.header": {
@@ -297,6 +317,10 @@ STRINGS: dict[str, dict[str, str]] = {
     "report.healthy_flows": {
         "fr": "[{label}] {n} conversation(s) au transport sain",
         "en": "[{label}] {n} conversation(s) with healthy transport",
+    },
+    "report.healthy_single_dsack": {
+        "fr": "    dont {n} avec un seul renvoi de donnees, que le pair a declare avoir recu en double (DSACK), et aucun autre paquet reemis ; detail avec --json",
+        "en": "    of which {n} with a single data resend, which the peer reported as received twice (DSACK), and no other re-sent packet; details with --json",
     },
     "report.silent_flows": {
         "fr": "{n} conversation(s) anodine(s) (trop peu de trafic pour juger)",

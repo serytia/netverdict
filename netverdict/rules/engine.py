@@ -198,6 +198,12 @@ class Rule:
     evidence: list[str]
     remediation: str
     scope: str = "flow"
+    # Regle RAS « a dire ». Le rapport console agrege les conversations saines
+    # en une ligne ; une regle RAS qui porte un FAIT (un envoi reste sans
+    # reponse) serait alors invisible pour qui lit l'ecran. Avec notice, son
+    # flux s'affiche avec sa preuve, comme un verdict. Ne change ni le verdict
+    # ni le code de sortie.
+    notice: bool = False
     # Traductions, par code de langue. Le francais reste dans les champs
     # ci-dessus (compatibilite : tout code existant lit `rule.title`).
     title_i18n: dict[str, str] = field(default_factory=dict)
@@ -216,6 +222,10 @@ class Rule:
         if scope not in SCOPES:
             raise RuleError(f"Regle {d['id']!r}: scope {scope!r} inconnu "
                             f"(attendu: {sorted(SCOPES)})")
+        notice = d.get("notice", False)
+        if not isinstance(notice, bool):
+            raise RuleError(f"Regle {d['id']!r}: notice vaut true ou false, "
+                            f"pas {notice!r}")
         # Champs freres `<champ>_<lang>` pour toute langue connue autre que le
         # francais, qui est porte par le champ nu. Une regle utilisateur qui
         # n'en fournit aucun reste parfaitement valide : elle sortira en
@@ -250,6 +260,7 @@ class Rule:
             unless=Clause.parse({"any": d["unless"]}) if d.get("unless") else None,
             evidence=list(d.get("evidence", [])),
             remediation=str(d.get("remediation", "")).strip(),
+            notice=notice,
             title_i18n=titres,
             evidence_i18n=preuves,
             remediation_i18n=remedes,
@@ -377,7 +388,9 @@ AMBIGU_FALLBACK = Rule(
     when=Clause(mode="all", children=[]),
     unless=None,
     evidence=[
-        "retrans={retrans_total} zw={zw_from_client}+{zw_from_server} "
+        "retrans={retrans_total} dsack={retrans_inutiles} "
+        "hors_compte={renvois_hors_compte} "
+        "zw={zw_from_client}+{zw_from_server} "
         "rst_midstream={rst_midstream} syn={syn_count} synack={synack_seen}",
     ],
     remediation=(
@@ -475,6 +488,30 @@ def evaluate(all_signals: list[FlowSignals], rules: list[Rule],
                 cle = "rtt.carried.one" if s.rtt_samples_carried == 1 else "rtt.carried"
                 contexte += t(cle, lang, n=s.rtt_samples_carried)
         sig_dict["rtt_context"] = contexte
+        # Meme principe pour les renvois que le pair a declares recus en
+        # double : un flux reste « transport sain » quand son seul renvoi est
+        # dans ce cas et que la capture ne montre aucun autre paquet reemis,
+        # et la preuve doit alors dire pourquoi le taux affiche depasse le
+        # seuil. Sinon elle dit seulement combien ils sont, et combien de
+        # paquets reemis restent hors du compte.
+        dsack = ""
+        if s.retrans_inutiles:
+            if s.retrans_total == 1 and s.renvois_hors_compte == 0:
+                dsack = t("retrans.dsack.seul", lang)
+            else:
+                dsack = t("retrans.dsack", lang, n=s.retrans_inutiles,
+                          total=s.retrans_total)
+                if s.renvois_hors_compte:
+                    dsack += t("retrans.hors_compte", lang,
+                               n=s.renvois_hors_compte)
+        sig_dict["dsack_context"] = dsack
+        # « 0 echange repondu, reponse la plus lente n/a ms » ne se lit pas.
+        if s.exchanges and s.ttfb_ms_max is not None:
+            echanges = t("echanges.repondus", lang, n=s.exchanges,
+                         ms=f"{s.ttfb_ms_max:.0f}")
+        else:
+            echanges = t("echanges.aucun", lang)
+        sig_dict["echanges_context"] = echanges
         matches = _matches_for(sig_dict, rules, lang)
         if not matches and _has_unexplained_anomaly(s):
             ev = [_FMT.vformat(t, (), sig_dict)
