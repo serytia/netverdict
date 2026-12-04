@@ -587,6 +587,104 @@ def test_capture_entiere_une_reponse_sans_question_ne_ferme_pas_l_autre_type(tmp
     assert entier["orphelines"] == 1
 
 
+# (variante, etiquette VLAN des questions, des reponses, longueur du nom,
+# SERVFAIL ou rien pour AAAA, reponses orphelines de la lecture coupee)
+QUESTION_ABSENTE = [("type_coupe_cote_reponses_servfail", None, 100, 36, True, 1),
+                    ("type_coupe_cote_questions_servfail", 100, None, 36, True, 1),
+                    ("type_coupe_cote_reponses_sans_reponse", None, 100, 36, False, 0),
+                    ("type_coupe_des_deux_cotes_servfail", None, None, 40, True, 1)]
+
+
+@pytest.mark.parametrize("variante,vlan_q,vlan_r,n,servfail,orphelines", QUESTION_ABSENTE,
+                         ids=[q[0] for q in QUESTION_ABSENTE])
+def test_limite_une_reponse_sans_sa_question_ferme_la_question_de_l_autre_type(
+        tmp_path, capsys, variante, vlan_q, vlan_r, n, servfail, orphelines):
+    # UNE LIMITE, dite au README, pas un comportement voulu (relecture du
+    # 04/12/2026). A et AAAA posees du meme port avec le meme identifiant ;
+    # la question A n'est pas dans la capture (paquet perdu par le noyau).
+    # La reponse A arrive, puis AAAA recoit SERVFAIL, ou rien. Le type est
+    # coupe d'un cote au moins : rien ne distingue la reponse A d'une
+    # reponse a AAAA, elle ferme la question AAAA, et la panne de celle-ci
+    # est perdue, code retour 0 la ou la capture entiere rend 1. Coupe des
+    # deux cotes, c'est deja la lecture de main (l'appariement exact les
+    # marie) ; d'un seul cote, main ne rattachait pas la reponse et gardait
+    # l'alerte. Ce test tient le README a jour : s'il casse, la limite a
+    # bouge.
+    nom = _nom(n)
+    trames = [_udp(0.000020, C4, R4, 40860, 53, _dns(0x8e01, nom, AAAA), vlan=vlan_q),
+              _udp(0.004, R4, C4, 53, 40860, _dns(0x8e01, nom, A, True), vlan=vlan_r)]
+    if servfail:
+        trames.append(_udp(0.008, R4, C4, 53, 40860, _servfail(0x8e01, nom, AAAA), vlan=vlan_r))
+    trames.append(_udp(9.0, C4, AUTRE4, 47000, 47001, b"bruit"))
+    entier, coupe = _les_deux(capsys, tmp_path, variante, trames, ETHERNET)
+    assert entier["code"] == 1
+    assert [r[1] for r in entier["resolutions"]] == (
+        ["dns-servfail"] if servfail else ["dns-no-answer"])
+    assert coupe["code"] == 0
+    assert [(r[1], r[2]) for r in coupe["resolutions"]] == [("dns-clean", 1)]
+    assert coupe["orphelines"] == orphelines
+
+
+AUTRE_NOM = [("question_absente", False), ("double_tardif", True)]
+
+
+@pytest.mark.parametrize("variante,double", AUTRE_NOM, ids=[a[0] for a in AUTRE_NOM])
+def test_limite_la_reponse_a_un_autre_nom_de_meme_debut_ferme_la_question(
+        tmp_path, capsys, variante, double):
+    # UNE LIMITE, dite au README, deja dans main, pas un comportement voulu.
+    # Port et identifiant fixes, deux noms de 43 caracteres que la coupe
+    # (-s 80, des deux cotes) ne distingue pas. La reponse au premier nom
+    # arrive sans sa question (perdue par le noyau), ou en double apres la
+    # question du second (port-miroir, le premier deja repondu) ; le second
+    # recoit SERVFAIL. Meme cle, meme port, meme identifiant : l'appariement
+    # exact donne la reponse au premier nom a la question du second, et son
+    # SERVFAIL est perdu, code retour 0 la ou la capture entiere rend 1.
+    n1 = _nom(43)
+    n2 = n1[:-13] + "y" + n1[-12:]
+    trames = []
+    if double:
+        trames += [_udp(0.000, C4, R4, 40880, 53, _dns(0x9001, n1, A)),
+                   _udp(0.004, R4, C4, 53, 40880, _dns(0x9001, n1, A, True))]
+    trames += [_udp(2.000, C4, R4, 40880, 53, _dns(0x9001, n2, A)),
+               _udp(2.002, R4, C4, 53, 40880, _dns(0x9001, n1, A, True)),
+               _udp(2.005, R4, C4, 53, 40880, _servfail(0x9001, n2, A)),
+               _udp(12.0, C4, AUTRE4, 47000, 47001, b"bruit")]
+    entier, coupe = _les_deux(capsys, tmp_path, variante, trames, ETHERNET, snaplen=80)
+    avant = ["dns-clean"] if double else []
+    assert entier["code"] == 1
+    assert [r[1] for r in entier["resolutions"]] == avant + ["dns-servfail"]
+    assert coupe["code"] == 0
+    assert [(r[1], r[2]) for r in coupe["resolutions"]] == [("dns-clean", 1)] * (2 if double else 1)
+
+
+@pytest.mark.parametrize("variante,vlan_q,vlan_r", REPOSEE, ids=[v[0] for v in REPOSEE])
+def test_prix_connu_un_autre_nom_de_meme_debut_apres_la_reponse_du_premier(
+        tmp_path, capsys, variante, vlan_q, vlan_r):
+    # UNE LIMITE, dite au README, pas un comportement voulu (relecture du
+    # 04/12/2026). Port et identifiant fixes : deux noms de 43 caracteres
+    # qui ne different que par leur suffixe (example.net, example.org),
+    # chacun repondu, deux secondes d'ecart. D'un cote la coupe tombe avant
+    # la difference, de l'autre apres : la reponse au second nom est
+    # compatible avec les deux resolutions de ce socket et de cet
+    # identifiant, elle reste orpheline, et le second nom sort « pas de
+    # reponse », RESEAU, code retour 1, sur du trafic sain. main la donnait
+    # a la plus recente resolution ouverte. C'est le prix de la garde qui
+    # retient une reponse ambigue (tests du double ci-dessus).
+    n1 = _nom(43)
+    n2 = n1[:-3] + "org"
+    trames = [_udp(0.000, C4, R4, 40870, 53, _dns(0x8f01, n1, A), vlan=vlan_q),
+              _udp(0.004, R4, C4, 53, 40870, _dns(0x8f01, n1, A, True), vlan=vlan_r),
+              _udp(2.000, C4, R4, 40870, 53, _dns(0x8f01, n2, A), vlan=vlan_q),
+              _udp(2.004, R4, C4, 53, 40870, _dns(0x8f01, n2, A, True), vlan=vlan_r),
+              _udp(9.0, C4, AUTRE4, 47000, 47001, b"bruit")]
+    entier, coupe = _les_deux(capsys, tmp_path, variante, trames, ETHERNET)
+    assert entier["code"] == 0
+    assert [(r[1], r[2]) for r in entier["resolutions"]] == [("dns-clean", 1), ("dns-clean", 1)]
+    assert coupe["code"] == 1
+    assert [(r[1], r[2]) for r in coupe["resolutions"]] == [("dns-clean", 1), ("dns-no-answer", 1)]
+    assert coupe["orphelines"] == 1
+
+
 # ------------------------------------------------------------------ chemin entier
 class TestNomEtTypeLus:
     """Le chemin du nom et du type lus ne change pas : le socket OU

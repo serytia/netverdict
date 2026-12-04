@@ -228,7 +228,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 813 automated tests, green on Linux, Windows and macOS
+- **Validated**: 821 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
   Linux kernel (netem, iptables, real sockets — `lab/`), plus the auditd join
@@ -314,20 +314,26 @@ the tool you imagine; real execution describes the one that exists.
     when the name or the type is cut: they can read as a single retried query,
     or as two unanswered queries when a query and its answer are not cut at
     the same place (a VLAN tag on one side only, for instance): NETWORK,
+    exit code 1, on healthy traffic; on a failure, "no answer" instead of
+    the SERVFAIL or the missing TCP retry the full capture reads;
+  - a query sent from the same port with the same transaction ID as an
+    earlier query already answered, which the cut does not tell apart from
+    it (the same query sent again as is, or another name that differs only
+    beyond the captured bytes), when a query and its answer are not cut at
+    the same place: the answer to the second one stays orphaned, and the
+    query comes out "no answer". When the client sends its queries again
+    because an answer was missing, the alert for that missing answer is
+    already there, and the exit code does not change; otherwise, NETWORK,
     exit code 1, on healthy traffic;
-  - a query sent again as is, from the same port with the same transaction
-    ID, after its answer, when a query and its answer are not cut at the
-    same place: the answer to the second one stays orphaned, and the query
-    comes out "no answer". When the client sends its queries again because
-    an answer was missing, the alert for that missing answer is already
-    there, and the exit code does not change; otherwise, NETWORK, exit code
-    1, on healthy traffic;
-  - an answer received twice (port mirror, capture on two interfaces)
-    whose copy arrives after a new query of another type (AAAA after A),
-    sent from the same port with the same transaction ID, when the name or
-    the type is cut: the copy can close that query, and a failure of it
-    (SERVFAIL, no answer) is lost: exit code 0 where the full capture
-    gives 1;
+  - an answer that closes another query than its own: its query is not in
+    the capture (a packet dropped by the kernel), or it is the copy of an
+    answer already received, arriving after a new query (port mirror,
+    capture on two interfaces). That other query must come from the same
+    port with the same transaction ID, and the cut must not tell it apart
+    from its own (another type of the same name, or another name with the
+    same beginning, when the name or the type is cut). A failure of that
+    query (SERVFAIL, no answer) is then lost: exit code 0 where the full
+    capture gives 1;
   - a TCP retry after a truncated answer (TC) that goes over a TCP/53
     connection opened more than one second earlier, when the capture keeps
     less than 12 bytes of the DNS message carried by TCP: the retry is not
@@ -343,10 +349,11 @@ the tool you imagine; real execution describes the one that exists.
   warning says that too-short UDP/53 datagrams were ignored.
 
   `capture.sh` captures on `-i any`. At `-s 256`, it avoids these shapes as
-  long as names stay under about 170 characters and each DNS message
-  carried by TCP fits in about 160 bytes over IPv6, 180 over IPv4 (256
-  minus the headers, TCP timestamps included). Beyond that, capture whole
-  frames (`capture.sh -s 65535`).
+  long as names stay under about 170 characters and each TCP/53 segment
+  carries less than about 160 bytes over IPv6, 180 over IPv4 (256 minus the
+  headers, TCP timestamps included; two DNS messages sent in the same
+  segment count together). Beyond that, capture whole frames
+  (`capture.sh -s 65535`).
 - `compare` is experimental: it matches segments by exact sequence number
   and length. Between two real hosts, segmentation offload (TSO, GSO, GRO)
   can cut the same bytes differently at each capture point, and `compare`

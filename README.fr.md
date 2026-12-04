@@ -296,7 +296,7 @@ un avec les extras installes, un sur le paquet construit.
 
 ## Statut de validation
 
-- **Valide** : 813 tests automatises, verts sur Linux, Windows et macOS
+- **Valide** : 821 tests automatises, verts sur Linux, Windows et macOS
   (Python 3.11 a 3.13) et sous fuseau decale.
 - **Valide au kernel** : 8 scenarios de panne reproduits par un vrai noyau
   Linux (netem, iptables, vraies sockets — `lab/`), plus la jointure auditd
@@ -378,20 +378,26 @@ imagine ; l'execution reelle decrit celui qui existe.
     question reemise, ou comme deux questions sans reponse quand la
     question et sa reponse ne sont pas coupees au meme endroit (etiquette
     VLAN d'un seul cote, par exemple) : RESEAU, code de retour 1, sur du
-    trafic sain ;
-  - une question reposee telle quelle, du meme port avec le meme
-    identifiant, apres sa reponse, quand la question et sa reponse ne sont
-    pas coupees au meme endroit : la reponse a la seconde reste orpheline,
-    et la question sort « pas de reponse ». Quand le client repose ses
-    questions parce qu'une reponse manquait, l'alerte de cette reponse
-    manquante est deja la, et le code de retour ne change pas ; sinon,
-    RESEAU, code de retour 1, sur du trafic sain ;
-  - une reponse recue deux fois (port-miroir, capture sur deux
-    interfaces) dont le double arrive apres une nouvelle question d'un
-    autre type (AAAA apres A), posee du meme port avec le meme
-    identifiant, quand le nom ou le type est coupe : le double peut fermer
-    cette question, et une panne de celle-ci (SERVFAIL, pas de reponse) est
-    perdue : code de retour 0 la ou la capture entiere rend 1 ;
+    trafic sain ; sur une panne, « pas de reponse » au lieu du SERVFAIL ou
+    du repli TCP manquant que lit la capture entiere ;
+  - une question posee du meme port avec le meme identifiant qu'une
+    question precedente deja repondue, et que la coupe ne distingue pas de
+    celle-ci (la meme question reposee telle quelle, ou un autre nom qui ne
+    differe qu'au-dela des octets captures), quand la question et sa
+    reponse ne sont pas coupees au meme endroit : la reponse a la seconde
+    reste orpheline, et la question sort « pas de reponse ». Quand le client
+    repose ses questions parce qu'une reponse manquait, l'alerte de cette
+    reponse manquante est deja la, et le code de retour ne change pas ;
+    sinon, RESEAU, code de retour 1, sur du trafic sain ;
+  - une reponse qui ferme une autre question que la sienne : sa question
+    n'est pas dans la capture (paquet perdu par le noyau), ou c'est le
+    double d'une reponse deja recue, arrive apres une nouvelle question
+    (port-miroir, capture sur deux interfaces). Il faut que cette autre
+    question soit posee du meme port avec le meme identifiant, et que la
+    coupe ne la distingue pas de la sienne (un autre type du meme nom, ou
+    un autre nom de meme debut, quand le nom ou le type est coupe). Une
+    panne de cette question (SERVFAIL, pas de reponse) est alors perdue :
+    code de retour 0 la ou la capture entiere rend 1 ;
   - un repli TCP apres une reponse tronquee (TC) qui passe par une
     connexion TCP/53 ouverte plus d'une seconde avant, quand la capture
     garde moins de 12 octets du message DNS porte par TCP : le repli n'est
@@ -410,10 +416,11 @@ imagine ; l'execution reelle decrit celui qui existe.
   trop courts ont ete ignores.
 
   `capture.sh` capture sous `-i any`. A `-s 256`, il evite ces formes tant
-  que les noms font moins de 170 caracteres environ et que chaque message
-  DNS porte par TCP tient dans 160 octets environ en IPv6, 180 en IPv4
-  (256 moins les en-tetes, horodatages TCP compris). Au-dela, capturer les
-  trames entieres (`capture.sh -s 65535`).
+  que les noms font moins de 170 caracteres environ et que chaque segment
+  TCP/53 porte moins de 160 octets environ en IPv6, 180 en IPv4 (256 moins
+  les en-tetes, horodatages TCP compris ; deux messages DNS envoyes dans le
+  meme segment comptent ensemble). Au-dela, capturer les trames entieres
+  (`capture.sh -s 65535`).
 - `compare` est experimental : il apparie les segments par numero de
   sequence et longueur exacts. Entre deux machines reelles, le decoupage
   materiel (TSO, GSO, GRO) peut couper les memes octets differemment a
