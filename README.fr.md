@@ -296,7 +296,7 @@ un avec les extras installes, un sur le paquet construit.
 
 ## Statut de validation
 
-- **Valide** : 799 tests automatises, verts sur Linux, Windows et macOS
+- **Valide** : 813 tests automatises, verts sur Linux, Windows et macOS
   (Python 3.11 a 3.13) et sous fuseau decale.
 - **Valide au kernel** : 8 scenarios de panne reproduits par un vrai noyau
   Linux (netem, iptables, vraies sockets — `lab/`), plus la jointure auditd
@@ -336,59 +336,84 @@ imagine ; l'execution reelle decrit celui qui existe.
 - **DoH et DoT sont invisibles.** La resolution chiffree passe en TCP/443 ou
   TCP/853 et ressemble a n'importe quelle connexion.
 - Les reponses DNS sont les premieres victimes d'un snaplen serre :
-  `tcpdump -s 96` laisse 54 octets de payload en Ethernet/IPv4, 48 en IPv4
-  et 28 en IPv6 sous `tcpdump -i any` (en-tete SLL2), assez pour l'en-tete
-  et une question courte, rarement pour les enregistrements de reponse. Les
-  adresses resolues sont perdues, donc les flux ne peuvent pas etre nommes.
-  Un nom long est coupe lui aussi, au-dela de 40 caracteres en
-  Ethernet/IPv4, de 34 en IPv4 et de 14 en IPv6 sous `-i any` : question et
-  reponse sont alors appariees par leur identifiant de transaction, et le
-  verdict affiche le debut du nom suivi de `...` ; quand la coupe ne prend
-  que le type, il s'affiche `?`. Pour une question seule sur son port
-  source, la latence, les reemissions et les codes de retour restent justes
-  tant que la capture garde les 12 premiers octets du message DNS, ou ils
-  vivent. En IPv6, `-s 68` ne les garde pas : le DNS n'est alors pas lu du
-  tout, un SERVFAIL, une lenteur ou une reemission ne donnent plus d'alerte
-  (code de retour 0), et seuls deux avertissements le disent. Plusieurs
-  questions sur le meme port ou sur la meme connexion TCP peuvent se lire
-  mal. Cinq formes rejouees ou le verdict est faux :
-  - deux noms differents qui commencent pareil dans les octets captures,
-    poses depuis le meme port, le second 0,5 s ou plus apres le premier
-    encore sans reponse : ils se lisent comme une seule resolution reemise.
-    Le « pas de reponse » ou la lenteur du premier disparait, remplace par
-    une reponse apres reemission ou par une lenteur qui n'a pas eu lieu
-    (rejoue en Ethernet, SLL et SLL2, de `-s 68` a `-s 128` en IPv4 et de
-    `-s 80` a `-s 128` en IPv6) ;
-  - la meme question reposee depuis le meme port avec un NOUVEL identifiant,
-    moins de 0,5 s apres la premiere, quand le nom ou le type est coupe :
-    rien ne la distingue alors des questions A et AAAA qu'une libc pose
-    ensemble, et elle se lit comme deux resolutions. Si l'une reste sans
-    reponse, l'alerte reste mais dit « pas de reponse » la ou la capture
-    entiere dit « reponse apres reemission » ; si les deux recoivent leur
-    reponse, la reemission n'est pas vue et le code de retour est 0 la ou
-    la capture entiere rend 1 (rejoue a `-s 96`, a 0,05, 0,2 et 0,4 s ; a
-    0,6 s la reemission est vue) ;
-  - les questions A et AAAA d'un meme nom posees avec le MEME identifiant
-    depuis le meme port, quand le nom ou le type est coupe : elles se lisent
-    comme une seule question reemise, RESEAU, code de retour 1, sur du
-    trafic sain (rejoue de `-s 68` a `-s 128` en IPv4 et de `-s 80` a
-    `-s 128` en IPv6) ;
+  `tcpdump -s 96` laisse 54 octets de message DNS en Ethernet/IPv4, 34 en
+  Ethernet/IPv6, et sous `tcpdump -i any` (en-tete SLL2) 48 en IPv4 et 28
+  en IPv6 : assez pour l'en-tete et une question courte, rarement pour les
+  enregistrements de reponse. Les adresses resolues sont perdues, donc les
+  flux ne peuvent pas etre nommes. Un nom long est coupe lui aussi, au-dela
+  de 40 caracteres en Ethernet/IPv4, de 20 en Ethernet/IPv6, de 34 en IPv4
+  et de 14 en IPv6 sous `-i any` : question et reponse sont alors
+  appariees par leur identifiant de transaction, et le verdict affiche le
+  debut du nom suivi de `...` ; quand la coupe ne prend que le type, il
+  s'affiche `?`. L'identifiant et le code de reponse (RCODE) vivent dans
+  les 12 premiers octets du message. Ce que la coupe fausse, c'est
+  surtout le regroupement des questions en resolutions et le rattachement
+  des reponses : sans le nom entier ou sans le type, deux questions
+  differentes peuvent se lire comme une seule reemise, une reemission
+  comme deux questions, et une reponse rester sans question. Formes
+  rejouees ou le verdict est faux :
+  - deux questions que la coupe rend identiques (deux noms qui commencent
+    pareil dans les octets captures, ou deux types d'un meme nom quand le
+    type est coupe), du meme client (et, quand le nom est coupe, du meme
+    port ou avec le meme identifiant), la seconde partie 0,5 s ou plus
+    apres la premiere encore sans reponse : elles peuvent se lire comme une
+    seule resolution reemise. Une panne de la premiere (pas de reponse,
+    lenteur) disparait alors, remplacee par une reponse apres reemission ou
+    par une lenteur qui n'a pas eu lieu ; et quand la premiere est repondue
+    apres le depart de la seconde, du trafic sain peut sortir « reponse
+    apres reemission », RESEAU, code de retour 1 ;
+  - la meme question reposee avec un NOUVEL identifiant, moins de 0,5 s
+    apres la precedente, quand le nom ou le type est coupe : rien ne la
+    distingue alors des questions A et AAAA qu'une libc pose ensemble, et
+    elle se lit comme une seconde resolution. Si l'une reste sans reponse,
+    l'alerte reste mais dit « pas de reponse » la ou la capture entiere dit
+    « reponse apres reemission » ; si les deux recoivent leur reponse, la
+    reemission peut ne pas etre vue, et le code de retour passer de 1 a 0 ;
+  - une reemission qui change a la fois de port et d'identifiant, quand le
+    nom est coupe : elle se lit comme un serveur muet suivi d'une reponse
+    rapide, la ou la capture entiere voit une reponse lente apres
+    reemission ;
+  - les questions A et AAAA d'un meme nom posees avec le MEME identifiant,
+    quand le nom ou le type est coupe : elles peuvent se lire comme une seule
+    question reemise, ou comme deux questions sans reponse quand la
+    question et sa reponse ne sont pas coupees au meme endroit (etiquette
+    VLAN d'un seul cote, par exemple) : RESEAU, code de retour 1, sur du
+    trafic sain ;
+  - une question reposee telle quelle, du meme port avec le meme
+    identifiant, apres sa reponse, quand la question et sa reponse ne sont
+    pas coupees au meme endroit : la reponse a la seconde reste orpheline,
+    et la question sort « pas de reponse ». Quand le client repose ses
+    questions parce qu'une reponse manquait, l'alerte de cette reponse
+    manquante est deja la, et le code de retour ne change pas ; sinon,
+    RESEAU, code de retour 1, sur du trafic sain ;
+  - une reponse recue deux fois (port-miroir, capture sur deux
+    interfaces) dont le double arrive apres une nouvelle question d'un
+    autre type (AAAA apres A), posee du meme port avec le meme
+    identifiant, quand le nom ou le type est coupe : le double peut fermer
+    cette question, et une panne de celle-ci (SERVFAIL, pas de reponse) est
+    perdue : code de retour 0 la ou la capture entiere rend 1 ;
   - un repli TCP apres une reponse tronquee (TC) qui passe par une
     connexion TCP/53 ouverte plus d'une seconde avant, quand la capture
     garde moins de 12 octets du message DNS porte par TCP : le repli n'est
     pas vu, et le verdict accuse « pas de repli TCP », RESEAU, code de
-    retour 1 (rejoue en IPv6 a `-s 80` et `-s 96`, en IPv4 a `-s 68`, et a
-    `-s 80` sous `-i any`) ;
+    retour 1 ;
   - une connexion TCP/53 qui porte plusieurs echanges a la suite, dont une
     reponse est coupee : la lecture du flux s'arrete a la coupe, et les
     questions dont la reponse vient apres sortent « pas de reponse »,
-    RESEAU, code de retour 1 (rejoue a `-s 96` et `-s 128`).
+    RESEAU, code de retour 1.
 
-  `capture.sh -s 256` lit ces cinq formes comme la capture entiere, tant
-  que chaque reponse portee par TCP tient dans 256 octets. Une reponse plus
-  longue reste coupee et la derniere forme revient (rejoue avec une
-  reponse de 677 octets) : capturer alors les trames entieres
-  (`capture.sh -s 65535`).
+  Quand la capture ne garde meme pas les 12 premiers octets (IPv6 a
+  `-s 68`), le DNS n'est pas lu du tout : aucune regle DNS ne s'applique
+  (SERVFAIL, REFUSED, NXDOMAIN, lenteur, question seule sans reponse,
+  reponse tronquee sans repli TCP, reemission repondue), et le code de
+  retour peut etre 0 ; un avertissement dit que des datagrammes UDP/53
+  trop courts ont ete ignores.
+
+  `capture.sh` capture sous `-i any`. A `-s 256`, il evite ces formes tant
+  que les noms font moins de 170 caracteres environ et que chaque message
+  DNS porte par TCP tient dans 160 octets environ en IPv6, 180 en IPv4
+  (256 moins les en-tetes, horodatages TCP compris). Au-dela, capturer les
+  trames entieres (`capture.sh -s 65535`).
 - `compare` est experimental : il apparie les segments par numero de
   sequence et longueur exacts. Entre deux machines reelles, le decoupage
   materiel (TSO, GSO, GRO) peut couper les memes octets differemment a

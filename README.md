@@ -228,7 +228,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 799 automated tests, green on Linux, Windows and macOS
+- **Validated**: 813 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
   Linux kernel (netem, iptables, real sockets — `lab/`), plus the auditd join
@@ -276,57 +276,77 @@ the tool you imagine; real execution describes the one that exists.
   TCP/853 and looks like any other connection. If a host resolves over DoH,
   netverdict sees the TCP flow to the resolver and nothing about the names.
 - DNS answers are the first casualty of a tight snaplen: `tcpdump -s 96`
-  leaves 54 bytes of payload on Ethernet/IPv4, 48 over IPv4 and 28 over IPv6
-  under `tcpdump -i any` (SLL2 header), enough for the header and a short
-  question, rarely enough for the answer records. The resolved addresses are
-  lost, so flows cannot be named. A long name is cut as well, beyond 40
-  characters on Ethernet/IPv4, 34 over IPv4 and 14 over IPv6 under
-  `-i any`: query and answer are then matched by their transaction ID, and
-  the verdict shows the beginning of the name followed by `...`; when the
-  cut only takes the type, it shows as `?`. For a query alone on its source
-  port, latency, retries and response codes stay accurate as long as the
-  capture keeps the first 12 bytes of the DNS message, where they live.
-  Over IPv6, `-s 68` does not keep them: DNS is then not read at all, a
-  SERVFAIL, a slow answer or a retry no longer raise an alert (exit code 0),
-  and only two warnings say so. Several queries on the same port or the
-  same TCP connection can be misread. Five replayed shapes where the
-  verdict is wrong:
-  - two different names that start the same within the captured bytes,
-    sent from the same port, the second one 0.5 s or more after the first,
-    still unanswered: they read as a single retried resolution. The first
-    one's "no answer" or slowness disappears, replaced by an answer after
-    retry or by a slowness that never happened (replayed on Ethernet, SLL and
-    SLL2, from `-s 68` to `-s 128` over IPv4 and from `-s 80` to `-s 128`
-    over IPv6);
-  - the same query sent again from the same port with a NEW transaction ID,
-    less than 0.5 s after the first one, when the name or the type is cut:
-    nothing then tells it apart from the A and AAAA queries a libc sends
-    together, and it reads as two resolutions. If one of them stays
-    unanswered, the alert remains but says "no answer" where the full
-    capture says "answered after retry"; if both get their answer, the
-    retry is not seen and the exit code is 0 where the full capture gives 1
-    (replayed at `-s 96`, at 0.05, 0.2 and 0.4 s; at 0.6 s the retry is
-    seen);
-  - the A and AAAA queries for one name sent with the SAME transaction ID
-    from the same port, when the name or the type is cut: they read as a
-    single retried query, NETWORK, exit code 1, on healthy traffic
-    (replayed from `-s 68` to `-s 128` over IPv4 and from `-s 80` to
-    `-s 128` over IPv6);
+  leaves 54 bytes of DNS message on Ethernet/IPv4, 34 on Ethernet/IPv6, and
+  under `tcpdump -i any` (SLL2 header) 48 over IPv4 and 28 over IPv6:
+  enough for the header and a short question, rarely enough for the answer
+  records. The resolved addresses are lost, so flows cannot be named. A
+  long name is cut as well, beyond 40 characters on Ethernet/IPv4, 20 on
+  Ethernet/IPv6, 34 over IPv4 and 14 over IPv6 under `-i any`: query and
+  answer are then matched by their transaction ID, and the verdict shows
+  the beginning of the name followed by `...`; when the cut only takes the
+  type, it shows as `?`. The transaction ID and the response code (RCODE)
+  live in the first 12 bytes of the message. What the cut mostly skews is
+  how queries are grouped into resolutions and how answers are matched to
+  them: without the whole name or without the type, two different queries
+  can read as a single retried one, a retry as two queries, and an answer
+  find no query. Replayed shapes where the verdict is wrong:
+  - two queries the cut makes identical (two names that start the same
+    within the captured bytes, or two types of one name when the type is
+    cut), from the same client (and, when the name is cut, from the same
+    port or with the same transaction ID), the second one sent 0.5 s or
+    more after the first, still unanswered: they can read as a single
+    retried resolution. A failure of the first one (no answer, slowness)
+    then disappears, replaced by an answer after retry or by a slowness
+    that never happened; and when the first one is answered after the
+    second one left, healthy traffic can come out "answered after retry",
+    NETWORK, exit code 1;
+  - the same query sent again with a NEW transaction ID, less than 0.5 s
+    after the previous one, when the name or the type is cut: nothing then
+    tells it apart from the A and AAAA queries a libc sends together, and
+    it reads as a second resolution. If one of them stays unanswered, the
+    alert remains but says "no answer" where the full capture says
+    "answered after retry"; if both get their answer, the retry may go
+    unseen, and the exit code turn from 1 to 0;
+  - a retry that changes both its port and its transaction ID, when the
+    name is cut: it reads as a silent server followed by a fast answer,
+    where the full capture sees a slow answer after retry;
+  - the A and AAAA queries for one name sent with the SAME transaction ID,
+    when the name or the type is cut: they can read as a single retried query,
+    or as two unanswered queries when a query and its answer are not cut at
+    the same place (a VLAN tag on one side only, for instance): NETWORK,
+    exit code 1, on healthy traffic;
+  - a query sent again as is, from the same port with the same transaction
+    ID, after its answer, when a query and its answer are not cut at the
+    same place: the answer to the second one stays orphaned, and the query
+    comes out "no answer". When the client sends its queries again because
+    an answer was missing, the alert for that missing answer is already
+    there, and the exit code does not change; otherwise, NETWORK, exit code
+    1, on healthy traffic;
+  - an answer received twice (port mirror, capture on two interfaces)
+    whose copy arrives after a new query of another type (AAAA after A),
+    sent from the same port with the same transaction ID, when the name or
+    the type is cut: the copy can close that query, and a failure of it
+    (SERVFAIL, no answer) is lost: exit code 0 where the full capture
+    gives 1;
   - a TCP retry after a truncated answer (TC) that goes over a TCP/53
     connection opened more than one second earlier, when the capture keeps
     less than 12 bytes of the DNS message carried by TCP: the retry is not
-    seen, and the verdict blames "no TCP retry", NETWORK, exit code 1
-    (replayed over IPv6 at `-s 80` and `-s 96`, over IPv4 at `-s 68`, and
-    at `-s 80` under `-i any`);
+    seen, and the verdict blames "no TCP retry", NETWORK, exit code 1;
   - a TCP/53 connection carrying several exchanges in a row, one answer of
     which is cut: reading the stream stops at the cut, and the queries
-    whose answer comes after it come out "no answer", NETWORK, exit code 1
-    (replayed at `-s 96` and `-s 128`).
+    whose answer comes after it come out "no answer", NETWORK, exit code 1.
 
-  `capture.sh -s 256` reads these five shapes like the full capture, as
-  long as each answer carried by TCP fits in 256 bytes. A longer answer is
-  still cut and the last shape comes back (replayed with a 677-byte
-  answer): capture whole frames then (`capture.sh -s 65535`).
+  When the capture does not even keep the first 12 bytes (IPv6 at
+  `-s 68`), DNS is not read at all: no DNS rule applies (SERVFAIL,
+  REFUSED, NXDOMAIN, slowness, single unanswered query, truncated answer
+  without TCP retry, answered retry), and the exit code can be 0; a
+  warning says that too-short UDP/53 datagrams were ignored.
+
+  `capture.sh` captures on `-i any`. At `-s 256`, it avoids these shapes as
+  long as names stay under about 170 characters and each DNS message
+  carried by TCP fits in about 160 bytes over IPv6, 180 over IPv4 (256
+  minus the headers, TCP timestamps included). Beyond that, capture whole
+  frames (`capture.sh -s 65535`).
 - `compare` is experimental: it matches segments by exact sequence number
   and length. Between two real hosts, segmentation offload (TSO, GSO, GRO)
   can cut the same bytes differently at each capture point, and `compare`

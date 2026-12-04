@@ -203,20 +203,22 @@ STRINGS: dict[str, dict[str, str]] = {
               "that delay adds to what the user experienced",
     },
     "report.dns_answers_unreadable": {
-        # Ne plus ecrire que latence et codes de retour « restent justes » :
-        # c'est vrai d'une question seule sur son port, pas des formes de
-        # trafic dites aux limites du README (revue du 04/12/2026).
+        # Ne plus ecrire que latence et codes de reponse « restent justes » :
+        # c'est faux des formes de trafic dites aux limites du README (revue
+        # du 04/12/2026). Et « codes de reponse » : le RCODE DNS, pas le
+        # code de retour de l'outil.
         "fr": "attention : {n} reponse(s) DNS coupee(s) par le snaplen : les "
               "adresses sont illisibles, donc aucun flux ne peut etre nomme. "
-              "Latence et codes de retour viennent de l'en-tete, qui reste "
-              "lu ; les cas ou la coupe fausse quand meme le verdict sont "
-              "aux limites du README (capturer avec un snaplen plus grand "
-              "pour les eviter)",
+              "Latence et codes de reponse DNS ne demandent que l'en-tete "
+              "du message, qui reste lu ; les cas ou la coupe fausse quand "
+              "meme le verdict sont aux limites du README (capturer avec un "
+              "snaplen plus grand pour les eviter)",
         "en": "warning: {n} DNS answer(s) cut by the snaplen: the addresses "
-              "are unreadable, so no flow can be named. Latency and response "
-              "codes come from the header, which is still read; the cases "
-              "where the cut still skews the verdict are in the README "
-              "limits (capture with a larger snaplen to avoid them)",
+              "are unreadable, so no flow can be named. Latency and DNS "
+              "response codes only need the message header, which is still "
+              "read; the cases where the cut still skews the verdict are in "
+              "the README limits (capture with a larger snaplen to avoid "
+              "them)",
     },
     "report.warn_dns_no_resolution": {
         "fr": "attention : {n} paquets DNS lus, mais aucune resolution n'a pu "

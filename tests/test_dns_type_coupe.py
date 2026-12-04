@@ -371,6 +371,221 @@ class TestNomEntierTypeCoupe:
         assert [(r[1], r[2]) for r in coupe["resolutions"]] == lecture
         assert coupe["types"] == ["?", "?"]
 
+    FRONTIERE = [("a_0_49_s", 0.49, 0, [("dns-clean", 1), ("dns-clean", 1)]),
+                 ("a_0_50_s", 0.50, 1, [("dns-answered-after-retry", 2)])]
+
+    @pytest.mark.parametrize("variante,ecart,code,lecture", FRONTIERE,
+                             ids=[f[0] for f in FRONTIERE])
+    def test_la_frontiere_du_prix_est_a_0_5_s(self, tmp_path, capsys,
+                                              variante, ecart, code, lecture):
+        # La frontiere que publie le README : reposee avec un nouvel
+        # identifiant 0,49 s apres, la question se lit comme une seconde
+        # resolution ; 0,50 s apres, comme la reemission que voit la capture
+        # entiere. Les deux reponses arrivent.
+        nom = _nom(40)
+        trames = [_udp(0.000, C4, R4, 40710, 53, _dns(0x7b01, nom, A)),
+                  _udp(ecart, C4, R4, 40710, 53, _dns(0x7b03, nom, A)),
+                  _udp(ecart + 0.004, R4, C4, 53, 40710, _dns(0x7b03, nom, A, True)),
+                  _udp(ecart + 0.030, R4, C4, 53, 40710, _dns(0x7b01, nom, A, True)),
+                  _udp(9.0, C4, AUTRE4, 47000, 47001, b"bruit")]
+        entier, coupe = _les_deux(capsys, tmp_path, variante, trames, ETHERNET)
+        assert entier["code"] == 1
+        assert [(r[1], r[2]) for r in entier["resolutions"]] == [("dns-answered-after-retry", 2)]
+        assert coupe["code"] == code
+        assert [(r[1], r[2]) for r in coupe["resolutions"]] == lecture
+
+    def test_la_meme_question_reposee_vite_avec_le_meme_identifiant(self, tmp_path, capsys):
+        # Meme socket, meme identifiant, 0,3 s plus tard : la meme question
+        # rejouee, une resolution a deux tentatives, comme en capture
+        # entiere. L'identifiant lie seul, sans attendre l'ecart d'un
+        # timeout ; c'est aussi ce qui laisse A et AAAA posees avec le meme
+        # identifiant se lire comme une reemission (limite dite au README).
+        nom = _nom(40)
+        trames = [_udp(0.000, C4, R4, 40720, 53, _dns(0x7c01, nom, A)),
+                  _udp(0.300, C4, R4, 40720, 53, _dns(0x7c01, nom, A)),
+                  _udp(0.304, R4, C4, 53, 40720, _dns(0x7c01, nom, A, True)),
+                  _udp(9.0, C4, AUTRE4, 47000, 47001, b"bruit")]
+        entier, coupe = _les_deux(capsys, tmp_path, "meme_id_vite", trames, ETHERNET)
+        assert _meme_lecture(entier, coupe)
+        assert [r[2] for r in coupe["resolutions"]] == [2]
+
+    TROIS = [("meme_identifiant_que_la_deuxieme", 0x7d03, [3]),
+             ("identifiant_neuf", 0x7d05, [2, 1])]
+
+    @pytest.mark.parametrize("variante,txid3,tentatives", TROIS, ids=[t[0] for t in TROIS])
+    def test_trois_questions_l_ecart_se_mesure_depuis_la_precedente(
+            self, tmp_path, capsys, variante, txid3, tentatives):
+        # A part a 0 s, repart a 0,6 s avec un nouvel identifiant (l'ecart
+        # d'un timeout la lie a la premiere), puis a 0,8 s. Avec
+        # l'identifiant de la deuxieme, elle la rejoint : une resolution a
+        # trois tentatives, comme en capture entiere. Avec un identifiant
+        # neuf, 0,2 s apres la precedente, c'est le prix dit au README : une
+        # seconde resolution. Le code retour reste celui de l'entiere.
+        nom = _nom(40)
+        trames = [_udp(0.000, C4, R4, 40730, 53, _dns(0x7d01, nom, A)),
+                  _udp(0.600, C4, R4, 40730, 53, _dns(0x7d03, nom, A)),
+                  _udp(0.800, C4, R4, 40730, 53, _dns(txid3, nom, A)),
+                  _udp(0.804, R4, C4, 53, 40730, _dns(txid3, nom, A, True)),
+                  _udp(9.0, C4, AUTRE4, 47000, 47001, b"bruit")]
+        entier, coupe = _les_deux(capsys, tmp_path, variante, trames, ETHERNET)
+        assert [r[2] for r in entier["resolutions"]] == [3]
+        assert [r[2] for r in coupe["resolutions"]] == tentatives
+        assert coupe["code"] == entier["code"] == 1
+
+
+# ------------------------------------------------------------------ meme txid, reponse en double
+def _servfail(txid, nom, qtype):
+    question = b"".join(bytes([len(x)]) + x.encode() for x in nom.split("."))
+    question += b"\x00" + struct.pack(">HH", qtype, 1)
+    return struct.pack(">HHHHHH", txid, 0x8182, 1, 0, 0, 0) + question
+
+
+MEME_TXID = [("a_et_aaaa_ensemble", 0.000020,
+              [("dns-no-answer", 1), ("dns-no-answer", 1)]),
+             ("aaaa_deux_secondes_apres", 2.0,
+              [("dns-clean", 1), ("dns-no-answer", 1)])]
+
+
+@pytest.mark.parametrize("variante,t_aaaa,lecture", MEME_TXID, ids=[v[0] for v in MEME_TXID])
+def test_une_reponse_recue_deux_fois_ne_ferme_pas_l_autre_question(tmp_path, capsys,
+                                                                   variante, t_aaaa, lecture):
+    # A et AAAA posees du meme socket avec le MEME identifiant (ensemble, ou
+    # AAAA deux secondes apres, comme un client a identifiant fixe). Les
+    # reponses portent un tag VLAN : la coupe prend leur type et laisse celui
+    # des questions. La reponse A arrive deux fois (port-miroir), AAAA recoit
+    # SERVFAIL. Rien ne dit quelle question une reponse sans type ferme quand
+    # deux resolutions ont ce socket et cet identifiant : elle reste
+    # orpheline, et la panne reste une alerte. Sans cette garde, le double de
+    # la reponse A fermait la question AAAA et le SERVFAIL restait
+    # orphelin : « 2 resolutions saines », code retour 0, la ou la capture
+    # entiere rend le SERVFAIL, code 1 (relecture du 04/12/2026).
+    nom = _nom(36)
+    trames = [_udp(0.000, C4, R4, 40800, 53, _dns(0x8a01, nom, A)),
+              _udp(0.004, R4, C4, 53, 40800, _dns(0x8a01, nom, A, True), vlan=100),
+              _udp(t_aaaa, C4, R4, 40800, 53, _dns(0x8a01, nom, AAAA)),
+              _udp(t_aaaa + 0.006, R4, C4, 53, 40800, _dns(0x8a01, nom, A, True), vlan=100),
+              _udp(t_aaaa + 0.008, R4, C4, 53, 40800, _servfail(0x8a01, nom, AAAA), vlan=100),
+              _udp(9.0, C4, AUTRE4, 47000, 47001, b"bruit")]
+    entier, coupe = _les_deux(capsys, tmp_path, variante, trames, ETHERNET)
+    assert entier["code"] == 1
+    assert [r[1] for r in entier["resolutions"]] == ["dns-clean", "dns-servfail"]
+    assert coupe["code"] == 1
+    assert [(r[1], r[2]) for r in coupe["resolutions"]] == lecture
+
+
+MEME_TXID_QUESTIONS = [("a_et_aaaa_ensemble", 0.000020,
+                        [("dns-answered-after-retry", 2)]),
+                       ("aaaa_deux_secondes_apres", 2.0,
+                        [("dns-clean", 1), ("dns-servfail", 1)])]
+
+
+@pytest.mark.parametrize("variante,t_aaaa,lecture", MEME_TXID_QUESTIONS,
+                         ids=[v[0] for v in MEME_TXID_QUESTIONS])
+def test_le_double_de_la_reponse_a_ne_ferme_pas_la_question_aaaa_au_type_coupe(
+        tmp_path, capsys, variante, t_aaaa, lecture):
+    # Le meme cas, l'etiquette VLAN cette fois sur les QUESTIONS : la coupe
+    # prend leur type et laisse celui des reponses. La resolution A apprend
+    # son type de sa reponse ; quand le double de cette reponse arrive, elle
+    # compte parmi les resolutions qu'il peut viser, et il reste orphelin.
+    # Sans cela, la question AAAA posee deux secondes apres, seule sans type
+    # sur ce socket, recevait le double : « 2 resolutions saines », code
+    # retour 0, le SERVFAIL orphelin (balayage du 04/12/2026). Posees
+    # ensemble avec le meme identifiant, A et AAAA se lisent comme une seule
+    # question reemise, limite dite au README : l'alerte reste.
+    nom = _nom(36)
+    trames = [_udp(0.000, C4, R4, 40820, 53, _dns(0x8c01, nom, A), vlan=100),
+              _udp(0.004, R4, C4, 53, 40820, _dns(0x8c01, nom, A, True)),
+              _udp(t_aaaa, C4, R4, 40820, 53, _dns(0x8c01, nom, AAAA), vlan=100),
+              _udp(t_aaaa + 0.006, R4, C4, 53, 40820, _dns(0x8c01, nom, A, True)),
+              _udp(t_aaaa + 0.008, R4, C4, 53, 40820, _servfail(0x8c01, nom, AAAA)),
+              _udp(9.0, C4, AUTRE4, 47000, 47001, b"bruit")]
+    entier, coupe = _les_deux(capsys, tmp_path, variante, trames, ETHERNET)
+    assert entier["code"] == 1
+    assert [r[1] for r in entier["resolutions"]] == ["dns-clean", "dns-servfail"]
+    assert coupe["code"] == 1
+    assert [(r[1], r[2]) for r in coupe["resolutions"]] == lecture
+
+
+REPOSEE = [("etiquette_sur_les_questions", 100, None),
+           ("etiquette_sur_les_reponses", None, 100)]
+
+
+@pytest.mark.parametrize("variante,vlan_q,vlan_r", REPOSEE, ids=[v[0] for v in REPOSEE])
+def test_prix_connu_une_question_reposee_telle_quelle_apres_sa_reponse(
+        tmp_path, capsys, variante, vlan_q, vlan_r):
+    # UNE LIMITE, dite au README, pas un comportement voulu. Le client
+    # repose la meme question A, du meme port avec le meme identifiant, deux
+    # secondes apres sa reponse, et la recoit. La question et sa reponse ne
+    # sont pas coupees au meme endroit : leurs cles different, la reponse
+    # passe par le repli par socket, ou la premiere resolution, deja
+    # repondue, compte aussi. Rien ne dit laquelle la reponse vise : elle
+    # reste orpheline, et la seconde question sort « pas de reponse »,
+    # RESEAU, code retour 1, sur du trafic sain. C'est le prix de la garde
+    # des deux tests ci-dessus. Ce test tient le README a jour : s'il
+    # casse, la limite a bouge.
+    nom = _nom(36)
+    trames = [_udp(0.000, C4, R4, 40830, 53, _dns(0x8d01, nom, A), vlan=vlan_q),
+              _udp(0.004, R4, C4, 53, 40830, _dns(0x8d01, nom, A, True), vlan=vlan_r),
+              _udp(2.000, C4, R4, 40830, 53, _dns(0x8d01, nom, A), vlan=vlan_q),
+              _udp(2.004, R4, C4, 53, 40830, _dns(0x8d01, nom, A, True), vlan=vlan_r),
+              _udp(9.0, C4, AUTRE4, 47000, 47001, b"bruit")]
+    entier, coupe = _les_deux(capsys, tmp_path, variante, trames, ETHERNET)
+    assert entier["code"] == 0
+    assert [(r[1], r[2]) for r in entier["resolutions"]] == [("dns-clean", 1), ("dns-clean", 1)]
+    assert coupe["code"] == 1
+    assert [(r[1], r[2]) for r in coupe["resolutions"]] == [("dns-clean", 1), ("dns-no-answer", 1)]
+    assert coupe["orphelines"] == 1
+
+
+DOUBLE_TARDIF = [("aaaa_en_servfail", True, ["dns-clean", "dns-servfail"]),
+                 ("aaaa_sans_reponse", False, ["dns-clean", "dns-no-answer"])]
+
+
+@pytest.mark.parametrize("variante,servfail,entiere", DOUBLE_TARDIF,
+                         ids=[d[0] for d in DOUBLE_TARDIF])
+def test_limite_un_double_tardif_ferme_la_question_suivante_du_meme_identifiant(
+        tmp_path, capsys, variante, servfail, entiere):
+    # UNE LIMITE, dite au README, deja dans main, pas un comportement voulu.
+    # Client a port et identifiant fixes : A, sa reponse, puis AAAA deux
+    # secondes apres ; un double de la reponse A arrive juste apres la
+    # question AAAA (port-miroir). Coupes au meme endroit (type coupe des
+    # deux cotes), la question AAAA et le double ont la meme cle, le meme
+    # port et le meme identifiant : l'appariement exact les marie. La panne
+    # de AAAA (SERVFAIL, ou pas de reponse) est perdue, code retour 0, la ou
+    # la capture entiere rend 1. Ce test tient le README a jour : s'il
+    # casse, la limite a bouge.
+    nom = _nom(40)
+    trames = [_udp(0.000, C4, R4, 40840, 53, _dns(0x0000, nom, A)),
+              _udp(0.004, R4, C4, 53, 40840, _dns(0x0000, nom, A, True)),
+              _udp(2.000, C4, R4, 40840, 53, _dns(0x0000, nom, AAAA)),
+              _udp(2.002, R4, C4, 53, 40840, _dns(0x0000, nom, A, True))]
+    if servfail:
+        trames.append(_udp(2.005, R4, C4, 53, 40840, _servfail(0x0000, nom, AAAA)))
+    trames.append(_udp(9.0, C4, AUTRE4, 47000, 47001, b"bruit"))
+    entier, coupe = _les_deux(capsys, tmp_path, variante, trames, ETHERNET)
+    assert entier["code"] == 1
+    assert [r[1] for r in entier["resolutions"]] == entiere
+    assert coupe["code"] == 0
+    assert [(r[1], r[2]) for r in coupe["resolutions"]] == [("dns-clean", 1), ("dns-clean", 1)]
+
+
+def test_capture_entiere_une_reponse_sans_question_ne_ferme_pas_l_autre_type(tmp_path, capsys):
+    # Capture entiere, client a identifiant fixe : la question A est partie
+    # juste avant le debut de la capture, AAAA juste apres, avec le meme
+    # identifiant. La reponse A n'a pas de question dans la capture : elle
+    # reste orpheline. Le repli par socket ne s'ouvre qu'a une lecture sans
+    # type ; deux types lus ne s'apparient jamais par ce chemin, sinon la
+    # reponse A fermerait la question AAAA et son SERVFAIL serait perdu.
+    nom = _nom(36)
+    trames = [_udp(0.000, C4, R4, 40810, 53, _dns(0x8b01, nom, AAAA)),
+              _udp(0.004, R4, C4, 53, 40810, _dns(0x8b01, nom, A, True)),
+              _udp(0.006, R4, C4, 53, 40810, _servfail(0x8b01, nom, AAAA)),
+              _udp(9.0, C4, AUTRE4, 47000, 47001, b"bruit")]
+    entier = _lecture(capsys, _ecrit(tmp_path, "question_avant_la_capture", trames, ETHERNET))
+    assert entier["code"] == 1
+    assert [r[1] for r in entier["resolutions"]] == ["dns-servfail"]
+    assert entier["orphelines"] == 1
+
 
 # ------------------------------------------------------------------ chemin entier
 class TestNomEtTypeLus:

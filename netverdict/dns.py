@@ -470,11 +470,31 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
                 # son debut doit commencer l'autre lecture. Deux noms lus en
                 # entier et differents ne s'apparient jamais par ce chemin, ni
                 # deux types lus.
+                # Ce chemin ne rattache la reponse que si UNE seule resolution
+                # de ce socket et de ce txid lui est compatible, repondue ou
+                # non. Deux resolutions compatibles (A et AAAA posees avec le
+                # meme txid, ou une question repondue puis reposee telle
+                # quelle) : rien ne dit laquelle la reponse ferme, et une
+                # reponse recue deux fois fermerait l'autre, au risque de
+                # rendre saine une resolution en panne (un SERVFAIL perdu,
+                # relecture du 04/12/2026). La reponse reste alors orpheline.
+                # Une resolution deja repondue dont le type, lu sur la
+                # question ou appris de sa reponse, est celui de la reponse
+                # compte parmi les compatibles : c'est elle que vise un double
+                # de sa reponse. Sans elle, le double d'une reponse A fermait
+                # la question AAAA posee ensuite sur ce socket avec ce txid,
+                # quand la coupe en avait pris le type (etiquette VLAN sur les
+                # questions, balayage du 04/12/2026). Une resolution ouverte
+                # de ce type aurait deja pris la reponse par l'appariement
+                # exact : ce cas ne fait que rendre le chemin plus prudent.
                 nom_m = m.qname or m.qname_partial
-                res = next((c for c in reversed(par_socket.get((k[0], m.dport, m.txid), []))
-                            if c.response is None and nom_m is not None
-                            and (c.qtype is None or m.qtype is None)
-                            and _noms_compatibles(c.qname, nom_m)), None)
+                compatibles = [c for c in par_socket.get((k[0], m.dport, m.txid), [])
+                               if nom_m is not None
+                               and (c.qtype is None or m.qtype is None
+                                    or c.qtype == m.qtype)
+                               and _noms_compatibles(c.qname, nom_m)]
+                res = (compatibles[0] if len(compatibles) == 1
+                       and compatibles[0].response is None else None)
                 if res is not None:
                     candidates = ouvertes.get(_cle(res.attempts[0]), [])
                     if m.qname is not None:
