@@ -296,7 +296,7 @@ un avec les extras installes, un sur le paquet construit.
 
 ## Statut de validation
 
-- **Valide** : 797 tests automatises, verts sur Linux, Windows et macOS
+- **Valide** : 799 tests automatises, verts sur Linux, Windows et macOS
   (Python 3.11 a 3.13) et sous fuseau decale.
 - **Valide au kernel** : 8 scenarios de panne reproduits par un vrai noyau
   Linux (netem, iptables, vraies sockets — `lab/`), plus la jointure auditd
@@ -347,9 +347,11 @@ imagine ; l'execution reelle decrit celui qui existe.
   que le type, il s'affiche `?`. Pour une question seule sur son port
   source, la latence, les reemissions et les codes de retour restent justes
   tant que la capture garde les 12 premiers octets du message DNS, ou ils
-  vivent (en IPv6, `-s 68` ne les garde pas). Plusieurs questions sur le
-  meme port ou sur la meme connexion TCP peuvent se lire mal. Trois formes
-  rejouees ou le verdict est faux :
+  vivent. En IPv6, `-s 68` ne les garde pas : le DNS n'est alors pas lu du
+  tout, un SERVFAIL, une lenteur ou une reemission ne donnent plus d'alerte
+  (code de retour 0), et seuls deux avertissements le disent. Plusieurs
+  questions sur le meme port ou sur la meme connexion TCP peuvent se lire
+  mal. Cinq formes rejouees ou le verdict est faux :
   - deux noms differents qui commencent pareil dans les octets captures,
     poses depuis le meme port, le second 0,5 s ou plus apres le premier
     encore sans reponse : ils se lisent comme une seule resolution reemise.
@@ -357,6 +359,20 @@ imagine ; l'execution reelle decrit celui qui existe.
     une reponse apres reemission ou par une lenteur qui n'a pas eu lieu
     (rejoue en Ethernet, SLL et SLL2, de `-s 68` a `-s 128` en IPv4 et de
     `-s 80` a `-s 128` en IPv6) ;
+  - la meme question reposee depuis le meme port avec un NOUVEL identifiant,
+    moins de 0,5 s apres la premiere, quand le nom ou le type est coupe :
+    rien ne la distingue alors des questions A et AAAA qu'une libc pose
+    ensemble, et elle se lit comme deux resolutions. Si l'une reste sans
+    reponse, l'alerte reste mais dit « pas de reponse » la ou la capture
+    entiere dit « reponse apres reemission » ; si les deux recoivent leur
+    reponse, la reemission n'est pas vue et le code de retour est 0 la ou
+    la capture entiere rend 1 (rejoue a `-s 96`, a 0,05, 0,2 et 0,4 s ; a
+    0,6 s la reemission est vue) ;
+  - les questions A et AAAA d'un meme nom posees avec le MEME identifiant
+    depuis le meme port, quand le nom ou le type est coupe : elles se lisent
+    comme une seule question reemise, RESEAU, code de retour 1, sur du
+    trafic sain (rejoue de `-s 68` a `-s 128` en IPv4 et de `-s 80` a
+    `-s 128` en IPv6) ;
   - un repli TCP apres une reponse tronquee (TC) qui passe par une
     connexion TCP/53 ouverte plus d'une seconde avant, quand la capture
     garde moins de 12 octets du message DNS porte par TCP : le repli n'est
@@ -368,9 +384,9 @@ imagine ; l'execution reelle decrit celui qui existe.
     questions dont la reponse vient apres sortent « pas de reponse »,
     RESEAU, code de retour 1 (rejoue a `-s 96` et `-s 128`).
 
-  `capture.sh -s 256` lit ces trois formes comme la capture entiere, tant
+  `capture.sh -s 256` lit ces cinq formes comme la capture entiere, tant
   que chaque reponse portee par TCP tient dans 256 octets. Une reponse plus
-  longue reste coupee et la troisieme forme revient (rejoue avec une
+  longue reste coupee et la derniere forme revient (rejoue avec une
   reponse de 677 octets) : capturer alors les trames entieres
   (`capture.sh -s 65535`).
 - `compare` est experimental : il apparie les segments par numero de

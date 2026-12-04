@@ -343,6 +343,34 @@ class TestNomEntierTypeCoupe:
         tronquee = next(e["signals"] for e in coupe["dns"] if e["signals"]["dns_truncated"])
         assert tronquee["tcp_retry_ok"] is True
 
+    PRIX = [("une_seule_reponse", False, 1, [("dns-no-answer", 1), ("dns-clean", 1)]),
+            ("les_deux_reponses", True, 0, [("dns-clean", 1), ("dns-clean", 1)])]
+
+    @pytest.mark.parametrize("variante,deux,code,lecture", PRIX, ids=[p[0] for p in PRIX])
+    def test_prix_connu_la_meme_question_reposee_vite_avec_un_nouvel_identifiant(
+            self, tmp_path, capsys, variante, deux, code, lecture):
+        # UNE LIMITE, dite au README, pas un comportement voulu. Le type
+        # coupe, la meme question A reposee du meme socket avec un nouvel
+        # identifiant 0,2 s plus tard ne se distingue pas de la paire A et
+        # AAAA d'une libc : elle se lit comme deux resolutions. La capture
+        # entiere y voit une reemission, RESEAU, code 1. Si une question
+        # reste sans reponse l'alerte reste, sous un autre nom ; si les deux
+        # sont repondues elle est perdue. Ce test tient le README a jour :
+        # s'il casse, la limite a bouge.
+        nom = _nom(40)
+        trames = [_udp(0.000, C4, R4, 40700, 53, _dns(0x7a01, nom, A)),
+                  _udp(0.200, C4, R4, 40700, 53, _dns(0x7a03, nom, A)),
+                  _udp(0.204, R4, C4, 53, 40700, _dns(0x7a03, nom, A, True))]
+        if deux:
+            trames.append(_udp(0.230, R4, C4, 53, 40700, _dns(0x7a01, nom, A, True)))
+        trames.append(_udp(9.0, C4, AUTRE4, 47000, 47001, b"bruit"))
+        entier, coupe = _les_deux(capsys, tmp_path, variante, trames, ETHERNET)
+        assert entier["code"] == 1
+        assert [(r[1], r[2]) for r in entier["resolutions"]] == [("dns-answered-after-retry", 2)]
+        assert coupe["code"] == code
+        assert [(r[1], r[2]) for r in coupe["resolutions"]] == lecture
+        assert coupe["types"] == ["?", "?"]
+
 
 # ------------------------------------------------------------------ chemin entier
 class TestNomEtTypeLus:

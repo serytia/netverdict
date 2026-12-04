@@ -228,7 +228,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 797 automated tests, green on Linux, Windows and macOS
+- **Validated**: 799 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
   Linux kernel (netem, iptables, real sockets — `lab/`), plus the auditd join
@@ -285,9 +285,11 @@ the tool you imagine; real execution describes the one that exists.
   the verdict shows the beginning of the name followed by `...`; when the
   cut only takes the type, it shows as `?`. For a query alone on its source
   port, latency, retries and response codes stay accurate as long as the
-  capture keeps the first 12 bytes of the DNS message, where they live
-  (over IPv6, `-s 68` does not keep them). Several queries on the same port
-  or the same TCP connection can be misread. Three replayed shapes where the
+  capture keeps the first 12 bytes of the DNS message, where they live.
+  Over IPv6, `-s 68` does not keep them: DNS is then not read at all, a
+  SERVFAIL, a slow answer or a retry no longer raise an alert (exit code 0),
+  and only two warnings say so. Several queries on the same port or the
+  same TCP connection can be misread. Five replayed shapes where the
   verdict is wrong:
   - two different names that start the same within the captured bytes,
     sent from the same port, the second one 0.5 s or more after the first,
@@ -296,6 +298,20 @@ the tool you imagine; real execution describes the one that exists.
     retry or by a slowness that never happened (replayed on Ethernet, SLL and
     SLL2, from `-s 68` to `-s 128` over IPv4 and from `-s 80` to `-s 128`
     over IPv6);
+  - the same query sent again from the same port with a NEW transaction ID,
+    less than 0.5 s after the first one, when the name or the type is cut:
+    nothing then tells it apart from the A and AAAA queries a libc sends
+    together, and it reads as two resolutions. If one of them stays
+    unanswered, the alert remains but says "no answer" where the full
+    capture says "answered after retry"; if both get their answer, the
+    retry is not seen and the exit code is 0 where the full capture gives 1
+    (replayed at `-s 96`, at 0.05, 0.2 and 0.4 s; at 0.6 s the retry is
+    seen);
+  - the A and AAAA queries for one name sent with the SAME transaction ID
+    from the same port, when the name or the type is cut: they read as a
+    single retried query, NETWORK, exit code 1, on healthy traffic
+    (replayed from `-s 68` to `-s 128` over IPv4 and from `-s 80` to
+    `-s 128` over IPv6);
   - a TCP retry after a truncated answer (TC) that goes over a TCP/53
     connection opened more than one second earlier, when the capture keeps
     less than 12 bytes of the DNS message carried by TCP: the retry is not
@@ -307,9 +323,9 @@ the tool you imagine; real execution describes the one that exists.
     whose answer comes after it come out "no answer", NETWORK, exit code 1
     (replayed at `-s 96` and `-s 128`).
 
-  `capture.sh -s 256` reads these three shapes like the full capture, as
+  `capture.sh -s 256` reads these five shapes like the full capture, as
   long as each answer carried by TCP fits in 256 bytes. A longer answer is
-  still cut and the third shape comes back (replayed with a 677-byte
+  still cut and the last shape comes back (replayed with a 677-byte
   answer): capture whole frames then (`capture.sh -s 65535`).
 - `compare` is experimental: it matches segments by exact sequence number
   and length. Between two real hosts, segmentation offload (TSO, GSO, GRO)

@@ -203,14 +203,20 @@ STRINGS: dict[str, dict[str, str]] = {
               "that delay adds to what the user experienced",
     },
     "report.dns_answers_unreadable": {
-        "fr": "attention : {n} reponse(s) DNS coupee(s) par le snaplen — "
-              "latence et codes de retour restent justes, mais les adresses "
-              "sont illisibles, donc aucun flux ne peut etre nomme "
-              "(capturer avec un snaplen plus grand pour les obtenir)",
-        "en": "warning: {n} DNS answer(s) cut by the snaplen — latency and "
-              "response codes remain accurate, but the addresses are "
-              "unreadable, so no flow can be named (capture with a larger "
-              "snaplen to get them)",
+        # Ne plus ecrire que latence et codes de retour « restent justes » :
+        # c'est vrai d'une question seule sur son port, pas des formes de
+        # trafic dites aux limites du README (revue du 04/12/2026).
+        "fr": "attention : {n} reponse(s) DNS coupee(s) par le snaplen : les "
+              "adresses sont illisibles, donc aucun flux ne peut etre nomme. "
+              "Latence et codes de retour viennent de l'en-tete, qui reste "
+              "lu ; les cas ou la coupe fausse quand meme le verdict sont "
+              "aux limites du README (capturer avec un snaplen plus grand "
+              "pour les eviter)",
+        "en": "warning: {n} DNS answer(s) cut by the snaplen: the addresses "
+              "are unreadable, so no flow can be named. Latency and response "
+              "codes come from the header, which is still read; the cases "
+              "where the cut still skews the verdict are in the README "
+              "limits (capture with a larger snaplen to avoid them)",
     },
     "report.warn_dns_no_resolution": {
         "fr": "attention : {n} paquets DNS lus, mais aucune resolution n'a pu "
