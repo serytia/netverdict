@@ -234,11 +234,8 @@ class TestFauxToutVaBien:
         sigs = [compute_signals(f) for f in build_flows(cap)]
         verdicts = evaluate(sigs, regles, lang="fr")
         ids = [fv.primary.rule.id if fv.primary else None for fv in verdicts]
-        # Le huitieme flux sortait par l'alerte de repli pour un renvoi que le
-        # client a declare recu en double (DSACK). C'est le seul renvoi du
-        # flux : il est tolere (correction du banc du 03/12/2026).
-        assert ids.count("clean") == 6 and ids.count(None) == 2
-        assert "fallback-ambigu" not in ids and len(ids) == 8
+        assert ids.count("clean") == 5 and ids.count(None) == 2
+        assert ids.count("fallback-ambigu") == 1 and len(ids) == 8
 
         con = Console(file=io.StringIO(), width=200, no_color=True)
         render_console(cap, verdicts, top=99, console=con, lang="fr")

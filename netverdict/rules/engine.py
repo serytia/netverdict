@@ -389,6 +389,7 @@ AMBIGU_FALLBACK = Rule(
     unless=None,
     evidence=[
         "retrans={retrans_total} dsack={retrans_inutiles} "
+        "hors_compte={renvois_hors_compte} "
         "zw={zw_from_client}+{zw_from_server} "
         "rst_midstream={rst_midstream} syn={syn_count} synack={synack_seen}",
     ],
@@ -489,16 +490,28 @@ def evaluate(all_signals: list[FlowSignals], rules: list[Rule],
         sig_dict["rtt_context"] = contexte
         # Meme principe pour les renvois que le pair a declares recus en
         # double : un flux reste « transport sain » quand son seul renvoi est
-        # dans ce cas, et la preuve doit alors dire pourquoi le taux affiche
-        # depasse le seuil. Sinon elle dit seulement combien ils sont.
+        # dans ce cas et que la capture ne montre aucun autre paquet reemis,
+        # et la preuve doit alors dire pourquoi le taux affiche depasse le
+        # seuil. Sinon elle dit seulement combien ils sont, et combien de
+        # paquets reemis restent hors du compte.
         dsack = ""
         if s.retrans_inutiles:
-            if s.retrans_total == 1:
+            if s.retrans_total == 1 and s.renvois_hors_compte == 0:
                 dsack = t("retrans.dsack.seul", lang)
             else:
                 dsack = t("retrans.dsack", lang, n=s.retrans_inutiles,
                           total=s.retrans_total)
+                if s.renvois_hors_compte:
+                    dsack += t("retrans.hors_compte", lang,
+                               n=s.renvois_hors_compte)
         sig_dict["dsack_context"] = dsack
+        # « 0 echange repondu, reponse la plus lente n/a ms » ne se lit pas.
+        if s.exchanges and s.ttfb_ms_max is not None:
+            echanges = t("echanges.repondus", lang, n=s.exchanges,
+                         ms=f"{s.ttfb_ms_max:.0f}")
+        else:
+            echanges = t("echanges.aucun", lang)
+        sig_dict["echanges_context"] = echanges
         matches = _matches_for(sig_dict, rules, lang)
         if not matches and _has_unexplained_anomaly(s):
             ev = [_FMT.vformat(t, (), sig_dict)

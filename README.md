@@ -225,7 +225,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 553 automated tests, green on Linux, Windows and macOS
+- **Validated**: 767 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
   Linux kernel (netem, iptables, real sockets — `lab/`), plus the auditd join
@@ -313,30 +313,53 @@ the tool you imagine; real execution describes the one that exists.
   `jitter` scenario (8 short HTTP requests under `netem delay 60ms 50ms`) is
   in that case and is no longer flagged on latency. Versions up to 0.9.0
   flagged it by comparing the two directions of the path, which also blamed
-  any slow but stable link. One of its eight flows still came out AMBIGUOUS
-  because of a single resend, which the client reported as received twice
-  (DSACK): that resend is now tolerated (next item), and the whole capture
-  exits with code 0.
+  any slow but stable link. The only signal that capture keeps is a resend
+  on one of its eight flows, which the client reports as received twice
+  (DSACK): that flow comes out AMBIGUOUS, and the capture exits with code 1.
+  It is the reason the tolerance in the next item has a floor.
 - A resend that the peer reports as received twice (DSACK, RFC 2883) is still
   counted as a retransmission, but it is also counted separately
-  (`retrans_inutiles`) and the report says so. Two effects. Loss verdicts and
+  (`retrans_inutiles`) and the report says so. Two effects. The three loss
+  verdicts (`retrans-heavy`, `perte-rafale-unique`, `perte-sans-reprise`) and
   the fallback alert show how many of their resends are in that case: close
   to the total, it is the signature of acknowledgements that are late or lost
   on the return path, or of a path that reorders or duplicates, rather than
   of a link losing packets in the direction of the resend. And a flow whose
-  ONLY resend is in that case stays a healthy transport, with evidence that
-  says so: on a short exchange, that single resend exceeded the 1 % threshold
-  and pushed a healthy flow into an alert (15 healthy captures out of the 486
-  of the 2026-12-03 bench). It is a tolerance, not a proof, and it stops at
-  one resend. A DSACK establishes that the peer received those bytes twice,
-  not that the original had arrived in time: a late acknowledgement, an
-  acknowledgement lost on the return path, a packet duplicated by the
-  network, and a loss repaired by a resend that the network duplicates, all
-  produce the same DSACK, and a capture cannot tell them apart. From two
-  resends on, the flow is judged as before. Two reading limits: at `-s 96`,
-  the DSACK block of an IPv6 packet that also carries timestamps is cut off
-  and is not seen (`capture.sh -s 256` keeps it); only the last 256 resends
-  of each direction are matched against a DSACK.
+  ONLY data resend is in that case stays a healthy transport, with evidence
+  that says so: on a short exchange, that single resend exceeded the 1 %
+  threshold and pushed a healthy flow into an alert (2026-12-03 bench: 15
+  healthy captures out of 486, that is 5 takes of 62-segment exchanges, each
+  kept in three forms). It is a tolerance, not a proof. A DSACK establishes
+  that the peer received those bytes twice, not that the original had
+  arrived in time: a late acknowledgement, an acknowledgement lost on the
+  return path, a packet duplicated by the network, and a loss repaired by a
+  resend that the network duplicates, all produce the same DSACK, and a
+  capture cannot tell them apart. So the tolerance has three bounds.
+  - A single resend: from two resends on, the flow is judged as before.
+  - No other sign in the flow. First, no other re-sent packet: a repeated
+    SYN or SYN/ACK, a bare FIN sent again, a keep-alive or window probe, a
+    repeated last byte, bytes that come by again within 3 ms (fast copy or
+    capture reordering, which nothing tells apart) and a segment overlapping
+    another one are not counted as retransmissions. They are counted
+    separately (`renvois_hors_compte`), and a single one removes the
+    tolerance: without that bound, a dead path or a vanished peer came out
+    healthy as soon as it also carried one resend reported as received
+    twice. Second, neither side asked again with three identical
+    acknowledgements in a row: such a burst says a segment did not arrive in
+    its place, loss or reordering.
+  - At least 20 data segments. Below that, this resend may be the only
+    witness of a path that delays: the `jitter` scenario above is made of
+    4-segment flows. 20 is a chosen floor, not a measured one: nothing was
+    measured between those 4 segments and the 62 of the bench exchanges.
+
+  Three reading limits. At `-s 96`, the DSACK block of an IPv6 packet that
+  also carries timestamps is cut off and is not seen (`capture.sh -s 256`
+  keeps it). Only the last 256 resends of each direction are matched against
+  a DSACK. And `renvois_hors_compte` only bounds this tolerance: a flow with
+  NO counted retransmission whose SYN was lost, whose FIN is never
+  acknowledged or whose peer stopped answering probes still comes out as
+  "healthy transport". That blind spot predates this version and is not
+  fixed in it.
 - A send from the client that the server acknowledges and never answers is NOT
   an alert. The flow comes out as "Healthy transport; the client's last send
   got no reply", exit code 0, with how long the wait lasted and what bounded
@@ -347,16 +370,28 @@ the tool you imagine; real execution describes the one that exists.
   captures of servers in normal service, 24 flows out of 217 ended on an
   acknowledged send that had been waiting at least 500 ms for a reply when
   the capture stopped. The line appears from 500 ms, the threshold beyond
-  which a reply that did arrive is already called slow. Three limits. The
-  wait is measured up to the last packet of the capture: if nothing follows
-  the acknowledgement there (capture filtered on that single flow, or an
-  interface where that flow is alone), no wait is measured and the flow comes
-  out as "healthy transport" as before. On the 2026-12-03 bench, the line
-  appears in 6 of the 11 captures of a silent application; the other 5 are in
-  that case. A flow whose opening is not in the capture does not get this
-  line (22 of the 24 flows above). Finally, taken on the client side, the
-  capture does not say whether a reply left the server and was lost on the
-  way.
+  which a reply that did arrive is already called slow. Its limits:
+  - The wait is measured up to the last packet of the capture. If nothing
+    follows the acknowledgement there (capture filtered on that single flow,
+    or an interface where that flow is alone), it comes down to that
+    acknowledgement's delay, the line does not appear and the flow comes out
+    as "healthy transport" as before. On the 2026-12-03 bench, the line
+    appears in 6 of the 11 captures of a silent application; the other 5 are
+    in that case.
+  - A flow whose opening is not in the capture does not get this line (22 of
+    the 24 flows above).
+  - Taken on the client side, the capture does not say whether a reply left
+    the server and was lost on the way.
+  - Any data from the server ends the wait: of two pipelined requests where
+    only the first gets its reply, the second is not reported.
+  - A close by the client bounds the wait: a request immediately followed by
+    its FIN (half-close) is not reported, even if the server still had to
+    answer. A send made after the server closed (FIN or RST) opens no wait.
+  - The wait starts at the send, not at its acknowledgement: if the
+    acknowledgement itself was late, the displayed duration includes it, and
+    the evidence gives that delay.
+  - Two captures merged into one file: the gap between them is counted as a
+    wait.
 - A latency plateau carried only by segments sent alone (one segment,
   nothing else outstanding, acknowledged late) is not flagged: from a single
   capture point, a path that got slower and a receiver delaying its ACKs

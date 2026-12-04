@@ -9,9 +9,11 @@ dans les compteurs des noyaux des deux bouts.
    du verdict « transport sain ». Desormais ces renvois sont comptes A PART
    (sans quitter le compte des retransmissions), les alertes disent combien ils
    sont, et un flux dont le SEUL renvoi est dans ce cas reste un transport
-   sain. Rien de plus : deux relectures adverses (04/12/2026) ont montre,
+   sain, s'il ne montre aucun autre paquet reemis et compte au moins 20
+   segments. Rien de plus : trois relectures adverses (04/12/2026) ont montre,
    captures a l'appui, qu'un DSACK ne prouve pas que l'original etait arrive
-   a temps.
+   a temps, et qu'une tolerance sans ces deux bornes rendait sains un chemin
+   mort et une capture prise sous gigue.
 2. Un envoi du client que le serveur acquitte et auquel il ne repond pas etait
    rendu « transport sain : le probleme n'est pas dans cette conversation »
    (onze prises sur onze). Le rapport dit desormais le fait. Il n'en fait
@@ -105,14 +107,16 @@ def _echanges_courts(cote, renvois=(7,), dsack=True, tours=20, c0=1000, s0=5000,
     apres l'avoir emise ; le client acquitte, et signale par un DSACK qu'il a
     recu ces octets deux fois. `cote` = le point de capture : cote serveur,
     l'accuse arrive apres le depart du renvoi ; cote client, il part avant
-    l'arrivee du renvoi. `bloc` impose le bloc DSACK du client."""
+    l'arrivee du renvoi. `bloc` impose le bloc DSACK du client. `dsack` : vrai,
+    faux, ou les tours dont le renvoi est declare recu en double."""
     port = 50100
     trames = _ouverture(0.0, port, c0, s0)
     c, s = c0 + 1, s0 + 1
     for k in range(tours):
         t = 1.0 + 0.3 * k
         fin = s + 2000
-        signale = [bloc or (s + 1228, fin)] if dsack else ()
+        avec = dsack if isinstance(dsack, bool) else k in dsack
+        signale = [bloc or (s + 1228, fin)] if avec else ()
         if cote == "serveur":
             trames += [_c(t, port, PA, c, s, 200), _s(t + 0.0003, port, PA, s, c + 200, 2000)]
             if k in renvois:
@@ -139,9 +143,11 @@ def test_un_flux_dont_le_seul_renvoi_est_declare_recu_en_double_reste_sain(tmp_p
     # avec un autre outil. C'est la regle qui le tolere, et sa preuve le dit.
     assert (s["retrans_total"], s["retrans_events"], s["retrans_inutiles"]) == (1, 1, 1)
     assert s["retrans_rate"] > 0.01
+    assert (s["renvois_hors_compte"], s["retrans_base"]) == (0, 41)
     assert (code, *_regle(flux)) == (0, "RAS", "clean")
     preuve = " ".join(flux["matches"][0]["evidence"])
-    assert "1 seul renvoi" in preuve and "DSACK" in preuve and "tolere" in preuve
+    assert "1 seul renvoi de donnees" in preuve and "DSACK" in preuve and "tolere" in preuve
+    assert "aucun autre paquet reemis" in preuve
     # La preuve ne pretend pas que rien n'etait perdu.
     assert "ne dit pas si l'original, ou son accuse, s'etait perdu" in preuve
 
@@ -150,7 +156,8 @@ def test_la_meme_preuve_en_anglais(tmp_path, capsys):
     code, _, (flux,) = _analyse(tmp_path, _echanges_courts("client"), capsys, lang="en")
     preuve = " ".join(flux["matches"][0]["evidence"])
     assert (code, *_regle(flux)) == (0, "RAS", "clean")
-    assert "single resend" in preuve and "DSACK" in preuve and "tolerated" in preuve
+    assert "single data resend" in preuve and "DSACK" in preuve and "tolerated" in preuve
+    assert "no other re-sent packet" in preuve
 
 
 @pytest.mark.parametrize("cote", ["serveur", "client"])
@@ -175,14 +182,17 @@ def test_deux_renvois_declares_recus_en_double_gardent_leur_alerte(tmp_path, cap
 
 
 def test_un_renvoi_refute_et_un_autre_qui_ne_l_est_pas_gardent_leur_alerte(tmp_path, capsys):
-    trames = _echanges_courts("serveur", tours=8)
-    s7 = 5001 + 2000 * 7
+    # Douze tours : le flux passe le plancher de vingt segments, c'est bien le
+    # second renvoi qui retire la tolerance.
+    trames = _echanges_courts("serveur", renvois=(11,), tours=12)
+    s11 = 5001 + 2000 * 11
     # 300 ms apres le renvoi refute, la meme fin repart et personne ne dit
     # l'avoir recue en double.
-    trames.append(_s(1.0 + 0.3 * 7 + 0.31, 50100, PA, s7 + 1228, 1001 + 200 * 8, 772))
+    trames.append(_s(1.0 + 0.3 * 11 + 0.31, 50100, PA, s11 + 1228, 1001 + 200 * 12, 772))
     code, _, (flux,) = _analyse(tmp_path, trames, capsys)
     s = flux["signals"]
     assert (s["retrans_total"], s["retrans_inutiles"]) == (2, 1)
+    assert (s["renvois_hors_compte"], s["retrans_base"]) == (0, 26)
     assert code == 1 and flux["verdict"] != "RAS"
 
 
@@ -301,11 +311,17 @@ def test_les_comptes_ne_dependent_pas_de_l_ordre_du_dsack_et_du_renvoi_suivant(t
 
 
 def _echange_ferme(bloc_jusqu_au_fin, fin_deja_acquitte):
-    """Le serveur emet 600 octets puis un FIN seul, puis renvoie les 600
-    octets AVEC le FIN. Le client signale le renvoi par un DSACK."""
+    """Dix echanges, puis le serveur emet 600 octets et un FIN seul, puis
+    renvoie les 600 octets AVEC le FIN. Le client signale le renvoi par un
+    DSACK."""
     port = 50700
     trames = _ouverture(0.0, port, 1000, 5000)
     c, s = 1001, 5001
+    for k in range(10):
+        t = 0.1 + 0.05 * k
+        trames += [_c(t, port, PA, c, s, 200), _s(t + 0.004, port, PA, s, c + 200, 600),
+                   _c(t + 0.006, port, TH_ACK, c + 200, s + 600)]
+        c, s = c + 200, s + 600
     trames += [_c(1.0, port, PA, c, s, 200), _s(1.004, port, PA, s, c + 200, 600),
                _s(1.0041, port, TH_FIN | TH_ACK, s + 600, c + 200),
                _c(1.006, port, TH_ACK, c + 200, s + (601 if fin_deja_acquitte else 600)),
@@ -331,6 +347,9 @@ def test_un_renvoi_avec_fin_entierement_recu_en_double_est_tolere(tmp_path, caps
     code, _, (flux,) = _analyse(tmp_path, _echange_ferme(True, True), capsys)
     sig = flux["signals"]
     assert (sig["retrans_total"], sig["retrans_inutiles"]) == (1, 1)
+    # Le renvoi porte des octets : c'est une retransmission comptee, pas un
+    # FIN seul reemis hors compte.
+    assert (sig["renvois_hors_compte"], sig["retrans_base"]) == (0, 23)
     assert (code, flux["verdict"]) == (0, "RAS")
 
 
@@ -362,40 +381,62 @@ def test_le_verdict_de_perte_dit_combien_de_renvois_le_pair_avait_deja(tmp_path,
     assert (s["retrans_total"], s["retrans_inutiles"], s["retrans_events"]) == (10, 10, 10)
     assert (code, *_regle(flux)) == (1, "RESEAU", "retrans-heavy")
     assert any("DSACK" in ligne and "10 sur 10" in ligne for ligne in flux["matches"][0]["evidence"])
+    _, _, (flux,) = _analyse(tmp_path, _renvois_hors_fin(10), capsys, lang="en")
+    assert any("(DSACK): 10 of 10" in ligne for ligne in flux["matches"][0]["evidence"])
 
 
-def test_un_dsack_ne_remonte_pas_au_dela_des_derniers_renvois(tmp_path):
+@pytest.mark.parametrize(("rang", "compte"), [(1, 1), (256, 1), (257, 0), (258, 0)])
+def test_un_dsack_remonte_aux_256_derniers_renvois_et_pas_au_dela(tmp_path, rang, compte):
     """Borne assumee : on ne garde que les 256 derniers renvois de chaque
-    sens. Un DSACK qui nomme un renvoi plus ancien n'est pas compte. Sans
-    effet sur un verdict : la tolerance ne vaut que pour un flux a un renvoi."""
+    sens. `rang` compte depuis le dernier renvoi (1). Un DSACK qui nomme le
+    256e est compte, un DSACK qui nomme le 257e ne l'est pas. Sans effet sur
+    un verdict : la tolerance ne vaut que pour un flux a un renvoi."""
     port = 50200
     trames = _ouverture(0.0, port, 1000, 5000)
     c, s = 1001, 5001
     trames.append(_c(0.99, port, PA, c, s, 200))
     c += 200
     t = 1.0
-    premier = None
+    blocs = []
     for k in range(258):
         trames += [_s(t, port, PA, s, c, 1000), _c(t + 0.002, port, TH_ACK, c, s + 1000),
                    _s(t + 0.050, port, PA, s, c, 1000)]
-        premier = premier or (s, s + 1000)
-        dernier = (s, s + 1000)
+        blocs.append((s, s + 1000))
         s, t = s + 1000, t + 0.1
-    trames += [_c(t, port, TH_ACK, c, s, sack=[premier]), _c(t + 0.001, port, TH_ACK, c, s, sack=[dernier])]
+    trames.append(_c(t, port, TH_ACK, c, s, sack=[blocs[-rang]]))
     (sig,) = _signaux(tmp_path, trames)
-    assert (sig.retrans_total, sig.retrans_inutiles) == (258, 1)
+    assert (sig.retrans_total, sig.retrans_inutiles) == (258, compte)
 
 
-def test_la_fixture_du_lab_reste_une_capture_reelle_de_ce_cas():
-    """tests/fixtures/lab/jitter.pcap, prise sur deux noyaux Linux : un flux
-    dont la fin de reponse (500 octets et le FIN) est renvoyee 31 ms plus tard
-    et que le client declare recue en double, FIN compris."""
+def test_un_dsack_designe_le_renvoi_le_plus_recent_qu_il_couvre(tmp_path):
+    """Deux renvois voisins. Un premier DSACK les couvre tous les deux : il
+    compte pour le plus recent. Un second ne couvre que le plus ancien : il le
+    compte a son tour. Parcourus dans l'autre sens, le premier DSACK
+    prendrait l'ancien et le second ne trouverait plus rien."""
+    trames = _reponse_puis_renvois([(0.030, 0, 1000, None), (0.031, 1000, 2000, (0, 2000))])
+    trames.append(_c(1.004 + 0.040, 50600, TH_ACK, 1201, 5001 + 2772, sack=[(5001, 5001 + 1000)]))
+    (sig,) = _signaux(tmp_path, trames)
+    assert (sig.retrans_total, sig.retrans_inutiles) == (2, 2)
+
+
+def test_la_capture_du_lab_prise_sous_gigue_garde_son_alerte():
+    """tests/fixtures/lab/jitter.pcap, prise sur deux noyaux Linux sous
+    `netem delay 60ms 50ms` : un flux dont la fin de reponse (500 octets et le
+    FIN) est renvoyee 31 ms plus tard et que le client declare recue en
+    double, FIN compris. Le DSACK est lu et compte. Mais le flux tient en 4
+    segments, et ce renvoi est le seul signal que la gigue injectee laisse
+    dans toute la capture : le tolerer rendait « tout sain », code 0, une
+    capture prise sur un chemin degrade (relecture du 04/12/2026)."""
     cap = read_capture(Path(__file__).parent / "fixtures" / "lab" / "jitter.pcap")
     sigs = [compute_signals(fl, cap.t_fin_fiable) for fl in build_flows(cap)]
     (sig,) = [x for x in sigs if x.cport == 37026]
     assert (sig.retrans_total, sig.retrans_inutiles) == (1, 1)
-    (fv,) = [v for v in evaluate(sigs, load_rules(), lang="fr") if v.signals.cport == 37026]
-    assert (fv.verdict, fv.primary.rule.id) == ("RAS", "clean")
+    assert (sig.renvois_hors_compte, sig.retrans_base) == (0, 4)
+    verdicts = evaluate(sigs, load_rules(), lang="fr")
+    (fv,) = [v for v in verdicts if v.signals.cport == 37026]
+    assert (fv.verdict, fv.primary.rule.id) == ("AMBIGU", "fallback-ambigu")
+    assert "retrans=1 dsack=1 hors_compte=0 " in fv.primary.evidence[0]
+    assert [v.verdict for v in verdicts].count("AMBIGU") == 1
 
 
 @pytest.mark.parametrize("opts, ack, attendu", [
@@ -425,6 +466,11 @@ def test_la_fixture_du_lab_reste_une_capture_reelle_de_ce_cas():
     (b"\x01\x01\x05\x0a" + struct.pack(">II", 200, 100), 200, None),
     # Deux blocs annonces, un seul present alors que l'en-tete est entier.
     (b"\x01\x01\x05\x12" + struct.pack(">II", 100, 200), 200, None),
+    # Second bloc a l'envers (sa fin precede son debut) : sur 32 bits qui
+    # rebouclent il « contiendrait » le premier. Il ne dit rien.
+    (b"\x01\x01\x05\x12" + struct.pack(">IIII", 300, 400, (300 - (1 << 30)) & M, 400 + (1 << 30)), 200, None),
+    # Le meme second bloc a l'endroit contient bien le premier.
+    (b"\x01\x01\x05\x12" + struct.pack(">IIII", 300, 400, 300 - 100, 400 + (1 << 30)), 200, (300, 400)),
 ])
 def test_lecture_du_bloc_dsack(opts, ack, attendu):
     assert _bloc_dsack(opts, ack) == attendu
@@ -553,6 +599,10 @@ def test_l_envoi_sans_reponse_est_dit_sans_devenir_une_alerte(tmp_path, capsys, 
     assert (flux["verdict"], [m["rule"] for m in flux["matches"]]) == ("RAS", ["envoi-sans-reponse"])
     preuve = " ".join(flux["matches"][0]["evidence"])
     assert "317" in preuve and "6007" in preuve
+    # « 0 echange repondu, reponse la plus lente n/a ms » ne se lisait pas.
+    assert "n/a" not in preuve
+    assert ("aucun echange repondu" if avant == 0
+            else "3 echange(s) repondu(s), reponse la plus lente 12 ms") in preuve
     assert code == 0
 
 
@@ -600,9 +650,10 @@ def test_le_rapport_console_dit_le_renvoi_tolere(tmp_path):
     pour que la tolerance ne soit pas visible du seul JSON."""
     sortie = _rapport_console(tmp_path, _echanges_courts("client") + _flux_temoin(8.0))
     assert "2 conversation(s) au transport sain" in sortie
-    assert "dont 1 avec un seul renvoi, que le pair a declare avoir recu en double (DSACK)" in sortie
+    assert ("dont 1 avec un seul renvoi de donnees, que le pair a declare avoir recu en double (DSACK), "
+            "et aucun autre paquet reemis") in sortie
     anglais = _rapport_console(tmp_path, _echanges_courts("client") + _flux_temoin(8.0), lang="en")
-    assert "of which 1 with a single resend" in anglais
+    assert "of which 1 with a single data resend" in anglais
     # Sans renvoi, la ligne n'existe pas.
     assert "seul renvoi" not in _rapport_console(tmp_path, _flux_temoin(1.0))
     # Un seul renvoi que le pair n'a PAS declare recu en double, sur un flux
@@ -612,6 +663,14 @@ def test_le_rapport_console_dit_le_renvoi_tolere(tmp_path):
     (sig,) = [x for x in _signaux(tmp_path, long_sans_dsack) if x.retrans_total]
     assert (sig.retrans_total, sig.retrans_inutiles) == (1, 0) and sig.retrans_rate < 0.01
     sortie = _rapport_console(tmp_path, long_sans_dsack)
+    assert "2 conversation(s) au transport sain" in sortie
+    assert "seul renvoi" not in sortie
+    # Deux renvois dont un seul declare recu en double, sous 1 % : sain par
+    # son taux, mais ce n'est pas « un seul renvoi ». La ligne ne le compte pas.
+    deux = _echanges_courts("client", renvois=(7, 50), dsack=(7,), tours=120) + _flux_temoin(40.0)
+    (sig,) = [x for x in _signaux(tmp_path, deux) if x.retrans_total]
+    assert (sig.retrans_total, sig.retrans_inutiles) == (2, 1) and sig.retrans_rate < 0.01
+    sortie = _rapport_console(tmp_path, deux)
     assert "2 conversation(s) au transport sain" in sortie
     assert "seul renvoi" not in sortie
 
@@ -629,7 +688,7 @@ def test_le_meme_fait_en_anglais(tmp_path, capsys):
     _, par_port, _ = _analyse(tmp_path, trames + _flux_temoin(t + 6.0), capsys, lang="en")
     m = par_port["50300"]["matches"][0]
     assert m["rule"] == "envoi-sans-reponse" and "no reply" in m["title"].lower()
-    assert "317" in " ".join(m["evidence"])
+    assert "317" in " ".join(m["evidence"]) and "no answered exchange" in " ".join(m["evidence"])
 
 
 @pytest.mark.parametrize(("suite_s", "attente_ms", "regle"), [
@@ -834,11 +893,238 @@ def test_la_meme_tolerance_vaut_pour_l_envoi_sans_reponse(tmp_path, capsys):
     """Les deux regles ont les memes conditions : un flux dont le seul renvoi
     a ete declare recu en double, et qui finit sur un envoi sans reponse, le
     dit aussi au lieu de retomber dans l'alerte de repli."""
-    trames = _echanges_courts("client", tours=8)
-    c, s = 1001 + 200 * 8, 5001 + 2000 * 8
-    trames += [_c(4.0, 50100, PA, c, s, 317), _s(4.0001, 50100, TH_ACK, s, c + 317)]
-    code, par_port, _ = _analyse(tmp_path, trames + _flux_temoin(10.0), capsys)
+    trames = _echanges_courts("client", tours=12)
+    c, s = 1001 + 200 * 12, 5001 + 2000 * 12
+    trames += [_c(5.0, 50100, PA, c, s, 317), _s(5.0001, 50100, TH_ACK, s, c + 317)]
+    code, par_port, _ = _analyse(tmp_path, trames + _flux_temoin(11.0), capsys)
     flux = par_port["50100"]
     assert (flux["signals"]["retrans_total"], flux["signals"]["retrans_inutiles"]) == (1, 1)
     assert (code, flux["verdict"], flux["matches"][0]["rule"]) == (0, "RAS", "envoi-sans-reponse")
     assert "1 seul renvoi" in " ".join(flux["matches"][0]["evidence"])
+
+
+def test_plusieurs_segments_sans_reponse_font_un_envoi_et_la_preuve_le_dit(tmp_path, capsys):
+    # Trois messages de 100 octets a une seconde d'ecart, acquittes, sans
+    # reponse : un envoi de 300 octets, et l'attente part du dernier segment.
+    port = 50300
+    trames = _ouverture(0.0, port, 1000, 5000)
+    c, s = 1001, 5001
+    for k in range(3):
+        trames += [_c(1.0 + k, port, PA, c, s, 100), _s(1.0001 + k, port, TH_ACK, s, c + 100)]
+        c += 100
+    code, par_port, _ = _analyse(tmp_path, trames + _flux_temoin(9.0), capsys)
+    flux = par_port["50300"]
+    assert flux["signals"]["envoi_sans_reponse_octets"] == 300
+    assert flux["signals"]["envoi_sans_reponse_ms"] == pytest.approx(6007, abs=1)
+    preuve = flux["matches"][0]["evidence"][0]
+    assert "300 octets en tout" in preuve and "apres son dernier segment" in preuve
+    assert (code, flux["matches"][0]["rule"]) == (0, "envoi-sans-reponse")
+
+
+def test_un_envoi_apres_la_fermeture_du_serveur_n_ouvre_pas_d_attente(tmp_path, capsys):
+    """Le serveur a repondu, puis ferme son cote. Ce que le client envoie
+    ensuite ne peut plus recevoir de reponse : le dire « reste sans reponse »
+    renverrait vers une application qui n'a plus la parole."""
+    port = 50300
+    trames = _ouverture(0.0, port, 1000, 5000)
+    c, s = 1001, 5001
+    trames += [_c(1.0, port, PA, c, s, 150), _s(1.012, port, PA, s, c + 150, 600),
+               _c(1.0125, port, TH_ACK, c + 150, s + 600),
+               _s(1.5, port, TH_FIN | TH_ACK, s + 600, c + 150), _c(1.5002, port, TH_ACK, c + 150, s + 601),
+               _c(2.0, port, PA, c + 150, s + 601, 100), _s(2.0002, port, TH_ACK, s + 601, c + 250)]
+    code, par_port, _ = _analyse(tmp_path, trames + _flux_temoin(8.0), capsys)
+    flux = par_port["50300"]
+    assert flux["signals"].get("envoi_sans_reponse_ms") is None
+    assert (code, flux["matches"][0]["rule"]) == (0, "clean")
+
+
+@pytest.mark.parametrize("fermeture", ["fin", "rst"])
+def test_une_attente_fermee_par_le_serveur_ne_repart_pas(tmp_path, fermeture):
+    """Le serveur ferme (FIN) ou coupe (RST) une seconde apres un envoi reste
+    sans reponse. Des octets du client qui passent ensuite ne rouvrent pas
+    l'attente : elle reste bornee par cette fermeture, sur le premier envoi."""
+    trames, t, c, s = _envoi_muet()
+    if fermeture == "fin":
+        trames += [_s(t + 1.0, 50300, TH_FIN | TH_ACK, s, c), _c(t + 1.0002, 50300, TH_ACK, c, s + 1)]
+    else:
+        trames.append(_s(t + 1.0, 50300, TH_RST, s, 0))
+    trames += [_c(t + 2.0, 50300, PA, c, s + 1, 100)]
+    sig = [x for x in _signaux(tmp_path, trames + _flux_temoin(t + 60.0)) if x.cport == 50300][0]
+    assert sig.envoi_sans_reponse_ms == pytest.approx(1000, abs=1)
+    assert (sig.envoi_sans_reponse_fin, sig.envoi_sans_reponse_octets) == ("server", 317)
+
+
+# --------------------------------------------------------------------------
+# 3. Les bornes de la tolerance (relecture du 04/12/2026)
+# --------------------------------------------------------------------------
+
+_PORT = 50100
+# Ou en sont les deux sens apres les vingt tours de _echanges_courts (le
+# dernier part a 6,7 s).
+_C20, _S20, _T20 = 1001 + 200 * 20, 5001 + 2000 * 20, 8.0
+
+
+def _pannes_hors_compte():
+    """Le flux court du banc, avec son seul renvoi declare recu en double, et
+    en plus un paquet reemis que le compte des retransmissions ne voit pas.
+    Rend {nom: (trames, paquets hors compte attendus)}."""
+    base = _echanges_courts("serveur")
+    c, s, t = _C20, _S20, _T20
+    return {
+        # Le premier SYN part une seconde plus tot et se perd.
+        "syn-perdu": ([_c(0.0, _PORT, TH_SYN, 1000, 0)] + [(ts + 1.0, tr) for ts, tr in base], 1),
+        "synack-reemis": (base + [_s(0.2, _PORT, TH_SYN | TH_ACK, 5000, 1001)], 1),
+        # Le FIN du serveur repart trois fois, jamais acquitte.
+        "fin-jamais-acquitte": (base + [_s(t + d, _PORT, TH_FIN | TH_ACK, s, c) for d in (0, 0.2, 0.6, 1.4)], 3),
+        # Chemin mort : le dernier octet du client repart trois fois.
+        "dernier-octet-jamais-acquitte": (base + [_c(t + d, _PORT, PA, c, s, 1) for d in (0, 0.2, 0.6, 1.4)], 3),
+        # Pair disparu : trois sondes de maintien sans reponse.
+        "sondes-sans-octet": (base + [_c(t + d, _PORT, TH_ACK, c - 1, s) for d in (0, 1, 2)], 3),
+        "sondes-d-un-octet": (base + [_c(t + d, _PORT, TH_ACK, c - 1, s, 1) for d in (0, 1, 2)], 3),
+        # Le client a ferme son cote (FIN acquitte) et sonde encore : la sonde se
+        # place sur le numero du FIN.
+        "sondes-apres-son-fin": (base + [_c(t, _PORT, TH_FIN | TH_ACK, c, s), _s(t + 0.0002, _PORT, TH_ACK, s, c + 1)]
+                                 + [_c(t + 1 + d, _PORT, TH_ACK, c, s) for d in (0, 1)], 2),
+        # Une sonde a laquelle le pair repond compte aussi : le champ compte des
+        # paquets reemis, il ne juge pas.
+        "sonde-repondue": (base + [_c(t, _PORT, TH_ACK, c - 1, s), _s(t + 0.0002, _PORT, TH_ACK, s, c)], 1),
+        # La reponse du tour 3 repasse une milliseconde apres : trop pres pour
+        # etre comptee comme retransmission.
+        "copie-rapprochee": (base + [_s(1.0 + 0.3 * 3 + 0.0013, _PORT, PA, 5001 + 2000 * 3, 1001 + 200 * 4, 2000)], 1),
+        # Un segment qui reemet 500 octets deja partis et en ajoute 500 neufs.
+        "recouvrement": (base + [_s(t, _PORT, PA, s - 500, c, 1000), _c(t + 0.001, _PORT, TH_ACK, c, s + 500)], 1),
+    }
+
+
+@pytest.mark.parametrize("panne", sorted(_pannes_hors_compte()))
+def test_un_autre_paquet_reemis_retire_la_tolerance(tmp_path, capsys, panne):
+    """La tolerance affirme « c'est le seul paquet reemis de ce flux ». Avec un
+    SYN perdu, un FIN ou un dernier octet jamais acquitte, des sondes sans
+    reponse ou une copie rapprochee, c'est faux : le flux garde l'alerte
+    qu'il avait avant la correction, et elle dit le compte."""
+    trames, attendu = _pannes_hors_compte()[panne]
+    code, _, (flux,) = _analyse(tmp_path, trames, capsys)
+    s = flux["signals"]
+    assert (s["retrans_total"], s["retrans_inutiles"]) == (1, 1)
+    assert s["renvois_hors_compte"] == attendu
+    assert (code, *_regle(flux)) == (1, "AMBIGU", "fallback-ambigu")
+    assert f"retrans=1 dsack=1 hors_compte={attendu} " in flux["matches"][0]["evidence"][0]
+
+
+@pytest.mark.parametrize("qui", ["client", "serveur"])
+def test_une_rafale_d_accuses_identiques_retire_la_tolerance(tmp_path, capsys, qui):
+    """Trois accuses identiques de suite : ce cote reclame un segment qui n'est
+    pas arrive a sa place, perte ou desordre. Ce n'est plus le renvoi de queue
+    isole que le banc a mesure sur des flux sains : le flux garde son alerte."""
+    c, s, t = _C20, _S20, _T20
+    if qui == "client":           # son dernier accuse du tour 19, puis trois identiques
+        rafale = [_c(t + 0.0001 * i, _PORT, TH_ACK, c, s) for i in range(3)]
+    else:                         # le serveur n'a encore emis aucun accuse sans donnee
+        rafale = [_s(t + 0.0001 * i, _PORT, TH_ACK, s, c) for i in range(4)]
+    code, _, (flux,) = _analyse(tmp_path, _echanges_courts("serveur") + rafale, capsys)
+    sig = flux["signals"]
+    assert (sig["retrans_total"], sig["retrans_inutiles"], sig["renvois_hors_compte"]) == (1, 1, 0)
+    assert (sig["dup_ack_bursts_from_client"], sig["dup_ack_bursts_from_server"]) == ((1, 0) if qui == "client" else (0, 1))
+    assert (code, *_regle(flux)) == (1, "AMBIGU", "fallback-ambigu")
+
+
+@pytest.mark.parametrize(("segments", "regle", "code"), [(19, "fallback-ambigu", 1), (20, "clean", 0)])
+def test_la_tolerance_demande_vingt_segments(tmp_path, capsys, segments, regle, code):
+    """Sous vingt segments de donnees, le renvoi declare recu en double peut
+    etre le seul temoin d'un chemin qui retarde : il garde son alerte. Neuf
+    tours et un renvoi font 19 segments ; un envoi de plus en fait 20."""
+    trames = _echanges_courts("serveur", tours=9)
+    if segments == 20:
+        c, s = 1001 + 200 * 9, 5001 + 2000 * 9
+        trames += [_c(5.0, _PORT, PA, c, s, 200), _s(5.0003, _PORT, TH_ACK, s, c + 200)]
+    obtenu, _, (flux,) = _analyse(tmp_path, trames, capsys)
+    sig = flux["signals"]
+    assert (sig["retrans_total"], sig["retrans_inutiles"], sig["renvois_hors_compte"]) == (1, 1, 0)
+    assert sig["retrans_base"] == segments
+    assert (obtenu, flux["matches"][0]["rule"]) == (code, regle)
+
+
+def test_un_flux_long_compte_ses_paquets_reemis_hors_compte(tmp_path, capsys):
+    """Sous 1 %, le flux est sain par son taux, tolerance ou pas. Sa preuve ne
+    dit alors pas « aucun autre paquet reemis » : elle les compte. Et la ligne
+    du rapport console sur les renvois toleres ne le range pas avec eux."""
+    c, s = 1001 + 200 * 120, 5001 + 2000 * 120
+    trames = _echanges_courts("serveur", tours=120)
+    for d in (0.0, 1.0):
+        trames += [_c(40.0 + d, _PORT, TH_ACK, c - 1, s), _s(40.0002 + d, _PORT, TH_ACK, s, c)]
+    code, _, (flux,) = _analyse(tmp_path, trames, capsys)
+    sig = flux["signals"]
+    assert (sig["retrans_total"], sig["retrans_inutiles"], sig["renvois_hors_compte"]) == (1, 1, 2)
+    assert sig["retrans_rate"] < 0.01
+    assert (code, *_regle(flux)) == (0, "RAS", "clean")
+    preuve = " ".join(flux["matches"][0]["evidence"])
+    assert "(DSACK) : 1 sur 1" in preuve and "hors de ce compte (SYN, FIN, sondes, copies rapprochees) : 2" in preuve
+    assert "tolere" not in preuve and "aucun autre paquet reemis" not in preuve
+    _, _, (flux,) = _analyse(tmp_path, trames, capsys, lang="en")
+    assert "outside that count (SYN, FIN, probes, close copies): 2" in " ".join(flux["matches"][0]["evidence"])
+    assert "seul renvoi" not in _rapport_console(tmp_path, trames)
+
+
+def _salve_renvoyee(n=10):
+    """Le serveur emet `n` segments ; les accuses tardent de 400 ms, il les
+    renvoie tous au RTO, et le client declare chacun recu en double. Puis la
+    session reprend."""
+    port = 50800
+    trames = _ouverture(0.0, port, 1000, 5000)
+    c, s = 1201, 5001
+    trames.append(_c(1.0, port, PA, 1001, s, 200))
+    for depart in (1.004, 1.210):
+        trames += [_s(depart + 0.0001 * i, port, PA, s + 1000 * i, c, 1000) for i in range(n)]
+    fin = s + 1000 * n
+    trames.append(_c(1.404, port, TH_ACK, c, fin))
+    trames += [_c(1.411 + 0.0001 * i, port, TH_ACK, c, fin, sack=[(s + 1000 * i, s + 1000 * (i + 1))])
+               for i in range(n)]
+    trames += [_c(2.0, port, PA, c, fin, 200), _s(2.004, port, PA, fin, c + 200, 1000),
+               _c(2.006, port, TH_ACK, c + 200, fin + 1000)]
+    return trames
+
+
+@pytest.mark.parametrize(("lang", "compte", "lecture"), [
+    ("fr", "(DSACK) : 10 sur 10", "SI LA LIGNE DSACK"),
+    ("en", "(DSACK): 10 of 10", "IF THE DSACK LINE"),
+])
+def test_la_rafale_unique_dit_combien_de_renvois_le_pair_avait_deja(tmp_path, capsys, lang, compte, lecture):
+    """Dix renvois sur dix declares recus en double : ce n'est pas une file
+    qui deborde, et le verdict de rafale ne le disait pas (relecture du
+    04/12/2026)."""
+    code, _, (flux,) = _analyse(tmp_path, _salve_renvoyee(), capsys, lang=lang)
+    s = flux["signals"]
+    assert (s["retrans_total"], s["retrans_inutiles"], s["retrans_events"]) == (10, 10, 1)
+    assert (code, *_regle(flux)) == (1, "AMBIGU", "perte-rafale-unique")
+    assert any(compte in ligne for ligne in flux["matches"][0]["evidence"])
+    assert lecture in flux["matches"][0]["remediation"]
+
+
+@pytest.mark.parametrize(("lang", "compte"), [("fr", "(DSACK) : 1 sur 5"), ("en", "(DSACK): 1 of 5")])
+def test_la_perte_sans_reprise_dit_combien_de_renvois_le_pair_avait_deja(tmp_path, capsys, lang, compte):
+    # Un renvoi declare recu en double, puis un segment neuf qui repart quatre
+    # fois en backoff sans jamais etre acquitte.
+    trames = _reponse_puis_renvois([(0.030, 2000, 2772, (2000, 2772))])
+    for d in (1.0, 1.2, 1.6, 2.4, 4.0):
+        trames.append(_s(1.004 + d, 50600, PA, 5001 + 2772, 1201, 1000))
+    code, _, (flux,) = _analyse(tmp_path, trames, capsys, lang=lang)
+    s = flux["signals"]
+    assert (s["retrans_total"], s["retrans_inutiles"]) == (5, 1)
+    assert (code, *_regle(flux)) == (1, "RESEAU", "perte-sans-reprise")
+    assert any(compte in ligne for ligne in flux["matches"][0]["evidence"])
+
+
+def test_un_accuse_ancien_arrive_apres_le_fin_n_est_pas_une_sonde(tmp_path, capsys):
+    """Vu sur la capture du lab prise sous gigue : un accuse du client, emis
+    avant son FIN, arrive apres lui. Il se trouve une position en arriere,
+    comme une sonde de maintien, mais son acquittement retarde sur celui du
+    FIN : ce n'est pas un paquet reemis, et la tolerance tient."""
+    c, s, t = _C20, _S20, _T20
+    trames = _echanges_courts("serveur") + [
+        _s(t, _PORT, PA, s, c, 500),
+        _c(t + 0.010, _PORT, TH_FIN | TH_ACK, c, s + 500),
+        _c(t + 0.030, _PORT, TH_ACK, c, s),                   # parti avant le FIN
+        _s(t + 0.031, _PORT, TH_ACK, s + 500, c + 1)]
+    code, _, (flux,) = _analyse(tmp_path, trames, capsys)
+    assert flux["signals"]["renvois_hors_compte"] == 0
+    assert (code, *_regle(flux)) == (0, "RAS", "clean")

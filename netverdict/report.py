@@ -608,7 +608,8 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
         # mot dans la ligne ci-dessus : la preuve, elle, n'est qu'en JSON.
         dsack_seul = sum(1 for fv in ras_flows
                          if fv.signals.retrans_total == 1
-                         and fv.signals.retrans_inutiles == 1)
+                         and fv.signals.retrans_inutiles == 1
+                         and fv.signals.renvois_hors_compte == 0)
         if dsack_seul:
             con.print(Text(t("report.healthy_single_dsack", lang, n=dsack_seul),
                            style="dim"))

@@ -179,16 +179,43 @@ class FlowSignals:
     # « transport sain ». Depuis une capture, rien ne separe ces cas.
     #
     # Le champ sert donc a deux choses, et a elles seules :
-    #   - les verdicts de perte disent combien de leurs renvois sont dans ce
-    #     cas (signature d'un chemin qui desordonne, duplique ou retarde par
-    #     a-coups plutot qu'il ne perd) ;
+    #   - les verdicts de perte (retrans-heavy, perte-rafale-unique,
+    #     perte-sans-reprise) et l'alerte de repli disent combien de leurs
+    #     renvois sont dans ce cas (signature d'un chemin qui desordonne,
+    #     duplique ou retarde par a-coups plutot qu'il ne perd) ;
     #   - un flux dont le SEUL renvoi est dans ce cas n'est pas sorti du
     #     transport sain pour si peu (regle `clean`, qui le dit dans sa
-    #     preuve). Mesure sur trafic reel, banc du 03/12/2026, verite prise
-    #     aux noyaux des deux bouts : sur un echange court, ce seul renvoi
-    #     depassait 1 % de « pertes » et faisait sortir un flux sain du
-    #     verdict de transport sain.
+    #     preuve), A CONDITION que la capture ne montre aucun autre paquet
+    #     reemis (renvois_hors_compte), qu'aucun cote n'ait reclame par trois
+    #     accuses identiques, et que le flux compte au moins 20 segments de
+    #     donnees. Mesure sur trafic reel, banc du 03/12/2026,
+    #     verite prise aux noyaux des deux bouts : sur un echange court (62
+    #     segments), ce seul renvoi depassait 1 % de « pertes » et faisait
+    #     sortir un flux sain du verdict de transport sain.
     retrans_inutiles: int = 0
+    # PAQUETS REEMIS QUE retrans_total NE COMPTE PAS. Le compte des
+    # retransmissions ne regarde que les segments porteurs de donnees, hors
+    # sondes, et hors copies trop rapprochees pour etre separees d'un
+    # desordre de capture. Restent donc dehors, et sont comptes ici :
+    #   - les SYN du client au-dela du premier, les SYN/ACK au-dela du premier ;
+    #   - un FIN seul reemis a la meme position ;
+    #   - les segments d'un octet au plus qui repetent le dernier octet emis
+    #     (sonde de maintien, sonde de fenetre, ou dernier octet d'un envoi
+    #     reemis faute d'accuse), et les sondes sans octet emises une position
+    #     en arriere ;
+    #   - les octets deja emis qui repassent dans la fenetre de
+    #     reordonnancement (_OOO_WINDOW_S) : copie rapide ou paquet arrive
+    #     dans le desordre, la capture ne les separe pas ;
+    #   - un segment qui recouvre en partie des octets deja emis.
+    # Le champ ne dit PAS que ces paquets signalent une perte : une sonde de
+    # maintien a laquelle le pair repond en fait partie. Il sert de GARDE : la
+    # tolerance d'un seul renvoi declare recu en double affirme « c'est le seul
+    # paquet reemis de ce flux », et cela doit etre vrai. Relecture du
+    # 04/12/2026 : avec un SYN perdu, un FIN jamais acquitte, un chemin mort
+    # sur un dernier octet ou un pair disparu sous ses sondes, le meme flux
+    # ressortait « transport sain » des qu'il portait en plus un renvoi
+    # declare recu en double.
+    renvois_hors_compte: int = 0
 
     # Latence sur la seule jambe retenue (point de capture <-> client ou serveur).
     rtt_ms_min: Optional[float] = None
@@ -626,6 +653,12 @@ def compute_signals(fl: Flow, t_fin: Optional[float] = None) -> FlowSignals:
             # Derniers renvois comptes de ce sens, du plus ancien au plus
             # recent (voir _refuter).
             self.renvois: deque[_Renvoi] = deque(maxlen=_DSACK_PROFONDEUR)
+            # Plus haute position de sequence emise par ce sens, SYN et FIN
+            # compris (chacun occupe un numero), et position de son FIN. Les
+            # deux servent a reconnaitre les paquets reemis que le compte des
+            # retransmissions ne voit pas (renvois_hors_compte).
+            self.seq_haut: Optional[int] = None
+            self.fin_pos: Optional[int] = None
 
     c2s, s2c = _Dir(), _Dir()
 
@@ -715,6 +748,33 @@ def compute_signals(fl: Flow, t_fin: Optional[float] = None) -> FlowSignals:
                 me.zw_periods.append((me.zw_open_ts, p.ts))
                 me.zw_open_ts = None
 
+        # ---- Paquets reemis hors du compte des retransmissions --------------
+        # (voir FlowSignals.renvois_hors_compte ; les SYN et SYN/ACK sont
+        # ajoutes a la consolidation, les segments de donnees plus bas.)
+        if not p.rst:
+            if not p.syn and p.payload_len == 0:
+                if p.fin:
+                    # FIN seul reemis a la position d'un FIN deja vu.
+                    if me.fin_pos is not None and p.seq == me.fin_pos:
+                        sig.renvois_hors_compte += 1
+                elif (me.seq_haut is not None
+                        and p.seq == seq_add(me.seq_haut, -1)
+                        and (me.ack_max is None
+                             or seq_le(me.ack_max, p.ack))):
+                    # Sonde de maintien sans octet : un accuse emis une
+                    # position en arriere de tout ce que ce sens a envoye.
+                    # Son acquittement est a jour : un accuse plus ancien,
+                    # emis avant un FIN et arrive apres lui dans la capture,
+                    # se trouve a la meme position sans etre une sonde (vu
+                    # sur tests/fixtures/lab/jitter.pcap, prise sous gigue).
+                    sig.renvois_hors_compte += 1
+            if p.fin and me.fin_pos is None:
+                me.fin_pos = seq_add(p.seq, p.payload_len)
+            haut = seq_add(p.seq, p.payload_len + (1 if p.syn else 0)
+                           + (1 if p.fin else 0))
+            if me.seq_haut is None or not seq_le(haut, me.seq_haut):
+                me.seq_haut = haut
+
         # ---- Donnees : retransmissions, RTT, volumes, TTFB -------------------
         if p.payload_len > 0:
             # Taille des segments du cote vise par le frag-needed, de part et
@@ -737,7 +797,9 @@ def compute_signals(fl: Flow, t_fin: Optional[float] = None) -> FlowSignals:
             is_old_data = (me.max_seq_end is not None
                            and seq_le(seq_end, me.max_seq_end))
             if is_keepalive:
-                pass
+                # Un octet au plus, qui repete le dernier emis : sonde, ou
+                # dernier octet reemis. Jamais compte comme retransmission.
+                sig.renvois_hors_compte += 1
             elif is_old_data:
                 # Retransmission si l'arrivee est hors fenetre de
                 # reordonnancement, OU si le pair a deja reclame par dup-ACK :
@@ -778,7 +840,12 @@ def compute_signals(fl: Flow, t_fin: Optional[float] = None) -> FlowSignals:
                     for se in [se for se in me.pending
                                if seq_le(first_retrans_byte, se)]:
                         me.pending.pop(se, None)
-                # sinon : reordonnancement de capture, pas une perte
+                else:
+                    # Reordonnancement de capture, pas compte comme une
+                    # perte. Mais une copie rapide (renvoi sur SACK, une
+                    # milliseconde apres) a exactement cette forme : le
+                    # paquet est note hors compte.
+                    sig.renvois_hors_compte += 1
             else:
                 if op.from_client:
                     sig.data_pkts_c2s += 1
@@ -792,6 +859,8 @@ def compute_signals(fl: Flow, t_fin: Optional[float] = None) -> FlowSignals:
                 if (me.max_seq_end is not None
                         and not seq_le(me.max_seq_end, p.seq)):
                     octets_neufs = (seq_end - me.max_seq_end) & (_MOD - 1)
+                    # Le debut du segment reemet des octets deja partis.
+                    sig.renvois_hors_compte += 1
                 me.pending[seq_end] = p.ts
                 me.max_seq_end = seq_end
                 me.t_max_seq = p.ts
@@ -811,19 +880,23 @@ def compute_signals(fl: Flow, t_fin: Optional[float] = None) -> FlowSignals:
                     if talk_state != "client":
                         talk_state = "client"
                         block_ack_measured = False
-                    if not is_old_data:
+                    if (not is_old_data and s2c.fin_ts is None
+                            and rst_info is None):
                         # Seuls des octets NEUFS ouvrent ou prolongent un
                         # envoi : la copie tardive d'une requete deja servie
-                        # n'en est pas un.
+                        # n'en est pas un. Et seulement tant que le serveur
+                        # peut encore repondre : apres son FIN, ou apres un
+                        # RST, un envoi du client n'attend plus rien, et le
+                        # dire « reste sans reponse » renverrait a tort vers
+                        # l'application (relecture du 04/12/2026). Une attente
+                        # deja ouverte reste alors bornee par cette fermeture.
                         if not envoi_ouvert:
                             envoi_ouvert = True
                             octets_envoi = 0
                         octets_envoi += octets_neufs
                         t_envoi = p.ts
-                        # Un octet neuf reste a acquitter, et rien n'a encore
-                        # ferme derriere lui.
+                        # Un octet neuf reste a acquitter.
                         t_ack_envoi = None
-                        cloture_envoi = None
                     last_c2s_data_ts = p.ts
                     last_c2s_seq_end = seq_end
                     if first_c2s_seq_end is None:
@@ -952,6 +1025,8 @@ def compute_signals(fl: Flow, t_fin: Optional[float] = None) -> FlowSignals:
     sig.syn_count = len(syn_times)
     if len(syn_times) >= 2:
         sig.syn_span_s = syn_times[-1] - syn_times[0]
+    sig.renvois_hors_compte += (max(0, len(syn_times) - 1)
+                                + max(0, nb_synack - 1))
     sig.established_seen = established_seen
     sig.handshake_complete = sig.synack_seen and (
         data_bidir_seen_c2s or data_bidir_seen_s2c

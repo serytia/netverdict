@@ -195,11 +195,7 @@ def test_des_connexions_de_latences_differentes_ne_se_pretent_aucune_mesure(tmp_
 def test_gigue_lab_mesures_et_verdict_de_chaque_flux(capsys):
     jitter = Path(__file__).parent / "fixtures" / "lab" / "jitter.pcap"
     code, flux = _analyse(jitter, capsys)
-    # Code 0 : la seule alerte de cette capture venait du seul renvoi du flux
-    # 37026, que le client a declare recu en double : il est tolere
-    # (correction du banc du 03/12/2026). La gigue sur des connexions courtes
-    # n'est signalee par aucune regle : limite ecrite au README.
-    assert code == 0 and len(flux) == 8
+    assert code == 1 and len(flux) == 8
     # Mesures en ms relues dans les trames. Avec une ou deux observations,
     # le percentile le plus proche donne ici la meme valeur pour min et p50.
     attendus = {
@@ -210,7 +206,7 @@ def test_gigue_lab_mesures_et_verdict_de_chaque_flux(capsys):
         36994: (2, 44.440, 89.014, None),
         37008: (1, 20.693, 20.693, "clean"),
         37014: (1, 85.188, 85.188, "clean"),
-        37026: (1, 55.372, 55.372, "clean"),
+        37026: (1, 55.372, 55.372, "fallback-ambigu"),
     }
     assert {row["signals"]["cport"] for row in flux} == set(attendus)
     for row in flux:

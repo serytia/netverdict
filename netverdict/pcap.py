@@ -480,7 +480,11 @@ def _bloc_dsack(opts: bytes, ack: int,
                 return (debut, fin)
             if len(corps) >= 16:
                 debut2, fin2 = struct.unpack(">II", corps[8:16])
-                if (debut2 != fin2 and _avant_ou_egal(debut2, debut)
+                # Le second bloc doit lui-meme etre a l'endroit : sur 32 bits
+                # qui rebouclent, un bloc a l'envers « contient » n'importe
+                # quoi (relecture du 04/12/2026).
+                if (debut2 != fin2 and _avant_ou_egal(debut2, fin2)
+                        and _avant_ou_egal(debut2, debut)
                         and _avant_ou_egal(fin, fin2)):
                     return (debut, fin)
             return None
