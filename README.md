@@ -289,7 +289,9 @@ the tool you imagine; real execution describes the one that exists.
   how queries are grouped into resolutions and how answers are matched to
   them: without the whole name or without the type, two different queries
   can read as a single retried one, a retry as two queries, and an answer
-  find no query. Replayed shapes where the verdict is wrong:
+  find no query. The list below is not closed: the cut can skew the DNS
+  verdict both ways, a lost failure (exit code 0) as well as a false alert
+  (exit code 1). Replayed shapes where the verdict is wrong:
   - two queries the cut makes identical (two names that start the same
     within the captured bytes, or two types of one name when the type is
     cut), from the same client (and, when the name is cut, from the same
@@ -317,11 +319,13 @@ the tool you imagine; real execution describes the one that exists.
     exit code 1, on healthy traffic; on a failure, "no answer" instead of
     the SERVFAIL or the missing TCP retry the full capture reads;
   - a query sent from the same port with the same transaction ID as an
-    earlier query already answered, which the cut does not tell apart from
-    it (the same query sent again as is, or another name that differs only
-    beyond the captured bytes), when a query and its answer are not cut at
-    the same place: the answer to the second one stays orphaned, and the
-    query comes out "no answer". When the client sends its queries again
+    earlier query already answered, when a query and its answer are not
+    cut at the same place and the cut, of the queries or of the answers,
+    does not tell the two apart (the same query sent again as is, or
+    another name that differs only beyond the bytes captured on one side:
+    the two names can then show as different): the answer to the second
+    one may stay orphaned, and the query come out "no answer", including
+    in place of a SERVFAIL. When the client sends its queries again
     because an answer was missing, the alert for that missing answer is
     already there, and the exit code does not change; otherwise, NETWORK,
     exit code 1, on healthy traffic;
@@ -333,27 +337,40 @@ the tool you imagine; real execution describes the one that exists.
     from its own (another type of the same name, or another name with the
     same beginning, when the name or the type is cut). A failure of that
     query (SERVFAIL, no answer) is then lost: exit code 0 where the full
-    capture gives 1;
+    capture gives 1. The other way round, when its own query is missing
+    from the capture, a failure carried by the answer (SERVFAIL, NXDOMAIN,
+    TC) is put on the other query, which is healthy: exit code 1 where the
+    full capture gives 0;
   - a TCP retry after a truncated answer (TC) that goes over a TCP/53
     connection opened more than one second earlier, when the capture keeps
     less than 12 bytes of the DNS message carried by TCP: the retry is not
     seen, and the verdict blames "no TCP retry", NETWORK, exit code 1;
-  - a TCP/53 connection carrying several exchanges in a row, one answer of
-    which is cut: reading the stream stops at the cut, and the queries
-    whose answer comes after it come out "no answer", NETWORK, exit code 1.
+  - a TCP/53 connection carrying several exchanges in a row, one segment of
+    which is cut: reading that direction of the stream stops at the cut.
+    If it is an answer, the queries whose answer comes after it come out
+    "no answer", NETWORK, exit code 1. If it is a query, the queries that
+    come after it are not read, their answers are matched to nothing, and
+    their failures (SERVFAIL, NXDOMAIN) are lost: exit code 0 where the
+    full capture gives 1. At the default snaplen of `capture.sh`
+    (`-s 96`), this is the case of any query carried by TCP whose name is
+    longer than 4 characters over IPv4 (16 without TCP timestamps): only
+    the first exchange of a connection is read; over IPv6 with timestamps,
+    DNS carried by TCP is not read at all, with no warning.
 
   When the capture does not even keep the first 12 bytes (IPv6 at
   `-s 68`), DNS is not read at all: no DNS rule applies (SERVFAIL,
   REFUSED, NXDOMAIN, slowness, single unanswered query, truncated answer
   without TCP retry, answered retry), and the exit code can be 0; a
-  warning says that too-short UDP/53 datagrams were ignored.
+  warning says that too-short UDP/53 datagrams were ignored. When only
+  the answers lose them (uneven cut), the queries can come out "no
+  answer", exit code 1, on healthy traffic.
 
   `capture.sh` captures on `-i any`. At `-s 256`, it avoids these shapes as
   long as names stay under about 170 characters and each TCP/53 segment
   carries less than about 160 bytes over IPv6, 180 over IPv4 (256 minus the
-  headers, TCP timestamps included; two DNS messages sent in the same
-  segment count together). Beyond that, capture whole frames
-  (`capture.sh -s 65535`).
+  headers, TCP timestamps included, no other TCP option; two DNS messages
+  sent in the same segment count together). Beyond that, capture whole
+  frames (`capture.sh -s 65535`).
 - `compare` is experimental: it matches segments by exact sequence number
   and length. Between two real hosts, segmentation offload (TSO, GSO, GRO)
   can cut the same bytes differently at each capture point, and `compare`

@@ -350,8 +350,10 @@ imagine ; l'execution reelle decrit celui qui existe.
   surtout le regroupement des questions en resolutions et le rattachement
   des reponses : sans le nom entier ou sans le type, deux questions
   differentes peuvent se lire comme une seule reemise, une reemission
-  comme deux questions, et une reponse rester sans question. Formes
-  rejouees ou le verdict est faux :
+  comme deux questions, et une reponse rester sans question. La liste
+  qui suit n'est pas close : la coupe peut fausser le verdict DNS dans
+  les deux sens, une panne perdue (code de retour 0) comme une fausse
+  alerte (code de retour 1). Formes rejouees ou le verdict est faux :
   - deux questions que la coupe rend identiques (deux noms qui commencent
     pareil dans les octets captures, ou deux types d'un meme nom quand le
     type est coupe), du meme client (et, quand le nom est coupe, du meme
@@ -381,11 +383,13 @@ imagine ; l'execution reelle decrit celui qui existe.
     trafic sain ; sur une panne, « pas de reponse » au lieu du SERVFAIL ou
     du repli TCP manquant que lit la capture entiere ;
   - une question posee du meme port avec le meme identifiant qu'une
-    question precedente deja repondue, et que la coupe ne distingue pas de
-    celle-ci (la meme question reposee telle quelle, ou un autre nom qui ne
-    differe qu'au-dela des octets captures), quand la question et sa
-    reponse ne sont pas coupees au meme endroit : la reponse a la seconde
-    reste orpheline, et la question sort « pas de reponse ». Quand le client
+    question precedente deja repondue, quand la question et sa reponse ne
+    sont pas coupees au meme endroit et que la coupe, des questions ou des
+    reponses, ne distingue pas les deux (la meme question reposee telle
+    quelle, ou un autre nom qui ne differe qu'au-dela des octets captures
+    d'un cote : les deux noms peuvent alors s'afficher differents) : la
+    reponse a la seconde peut rester orpheline, et la question sortir « pas
+    de reponse », y compris a la place d'un SERVFAIL. Quand le client
     repose ses questions parce qu'une reponse manquait, l'alerte de cette
     reponse manquante est deja la, et le code de retour ne change pas ;
     sinon, RESEAU, code de retour 1, sur du trafic sain ;
@@ -397,30 +401,43 @@ imagine ; l'execution reelle decrit celui qui existe.
     coupe ne la distingue pas de la sienne (un autre type du meme nom, ou
     un autre nom de meme debut, quand le nom ou le type est coupe). Une
     panne de cette question (SERVFAIL, pas de reponse) est alors perdue :
-    code de retour 0 la ou la capture entiere rend 1 ;
+    code de retour 0 la ou la capture entiere rend 1. A l'inverse, quand
+    sa propre question manque a la capture, une panne que porte la reponse
+    (SERVFAIL, NXDOMAIN, TC) est mise sur l'autre question, saine : code
+    de retour 1 la ou la capture entiere rend 0 ;
   - un repli TCP apres une reponse tronquee (TC) qui passe par une
     connexion TCP/53 ouverte plus d'une seconde avant, quand la capture
     garde moins de 12 octets du message DNS porte par TCP : le repli n'est
     pas vu, et le verdict accuse « pas de repli TCP », RESEAU, code de
     retour 1 ;
-  - une connexion TCP/53 qui porte plusieurs echanges a la suite, dont une
-    reponse est coupee : la lecture du flux s'arrete a la coupe, et les
-    questions dont la reponse vient apres sortent « pas de reponse »,
-    RESEAU, code de retour 1.
+  - une connexion TCP/53 qui porte plusieurs echanges a la suite, dont un
+    segment est coupe : la lecture de ce sens du flux s'arrete a la coupe.
+    Si c'est une reponse, les questions dont la reponse vient apres sortent
+    « pas de reponse », RESEAU, code de retour 1. Si c'est une question,
+    les questions qui viennent apres ne sont pas lues, leurs reponses ne
+    sont rattachees a rien, et leurs pannes (SERVFAIL, NXDOMAIN) sont
+    perdues : code de retour 0 la ou la capture entiere rend 1. Au snaplen
+    par defaut de `capture.sh` (`-s 96`), c'est le cas de toute question
+    portee par TCP des que le nom depasse 4 caracteres en IPv4 (16 sans
+    horodatages TCP) : seul le premier echange d'une connexion est lu ; en
+    IPv6 avec horodatages, le DNS porte par TCP n'est pas lu du tout, sans
+    avertissement.
 
   Quand la capture ne garde meme pas les 12 premiers octets (IPv6 a
   `-s 68`), le DNS n'est pas lu du tout : aucune regle DNS ne s'applique
   (SERVFAIL, REFUSED, NXDOMAIN, lenteur, question seule sans reponse,
   reponse tronquee sans repli TCP, reemission repondue), et le code de
   retour peut etre 0 ; un avertissement dit que des datagrammes UDP/53
-  trop courts ont ete ignores.
+  trop courts ont ete ignores. Quand seules les reponses les perdent
+  (coupe asymetrique), les questions peuvent sortir « pas de reponse »,
+  code de retour 1, sur du trafic sain.
 
   `capture.sh` capture sous `-i any`. A `-s 256`, il evite ces formes tant
   que les noms font moins de 170 caracteres environ et que chaque segment
   TCP/53 porte moins de 160 octets environ en IPv6, 180 en IPv4 (256 moins
-  les en-tetes, horodatages TCP compris ; deux messages DNS envoyes dans le
-  meme segment comptent ensemble). Au-dela, capturer les trames entieres
-  (`capture.sh -s 65535`).
+  les en-tetes, horodatages TCP compris, sans autre option TCP ; deux
+  messages DNS envoyes dans le meme segment comptent ensemble). Au-dela,
+  capturer les trames entieres (`capture.sh -s 65535`).
 - `compare` est experimental : il apparie les segments par numero de
   sequence et longueur exacts. Entre deux machines reelles, le decoupage
   materiel (TSO, GSO, GRO) peut couper les memes octets differemment a
