@@ -296,7 +296,7 @@ un avec les extras installes, un sur le paquet construit.
 
 ## Statut de validation
 
-- **Valide** : 772 tests automatises, verts sur Linux, Windows et macOS
+- **Valide** : 797 tests automatises, verts sur Linux, Windows et macOS
   (Python 3.11 a 3.13) et sous fuseau decale.
 - **Valide au kernel** : 8 scenarios de panne reproduits par un vrai noyau
   Linux (netem, iptables, vraies sockets — `lab/`), plus la jointure auditd
@@ -336,15 +336,43 @@ imagine ; l'execution reelle decrit celui qui existe.
 - **DoH et DoT sont invisibles.** La resolution chiffree passe en TCP/443 ou
   TCP/853 et ressemble a n'importe quelle connexion.
 - Les reponses DNS sont les premieres victimes d'un snaplen serre :
-  `tcpdump -s 96` laisse 54 octets de payload, assez pour l'en-tete et une
-  question courte, rarement pour les enregistrements de reponse. La latence,
-  les reemissions et les codes de retour restent JUSTES (ils vivent dans les
-  12 premiers octets) ; les adresses resolues non, donc les flux ne peuvent
-  pas etre nommes. Un nom de plus de 35 caracteres environ est coupe lui
-  aussi : question et reponse sont alors appariees par leur identifiant de
-  transaction, et le verdict affiche le debut du nom suivi de `...`. Le
-  rapport le DIT au lieu de deviner - capturer avec `capture.sh -s 256` pour
-  les obtenir.
+  `tcpdump -s 96` laisse 54 octets de payload en Ethernet/IPv4, 48 en IPv4
+  et 28 en IPv6 sous `tcpdump -i any` (en-tete SLL2), assez pour l'en-tete
+  et une question courte, rarement pour les enregistrements de reponse. Les
+  adresses resolues sont perdues, donc les flux ne peuvent pas etre nommes.
+  Un nom long est coupe lui aussi, au-dela de 40 caracteres en
+  Ethernet/IPv4, de 34 en IPv4 et de 14 en IPv6 sous `-i any` : question et
+  reponse sont alors appariees par leur identifiant de transaction, et le
+  verdict affiche le debut du nom suivi de `...` ; quand la coupe ne prend
+  que le type, il s'affiche `?`. Pour une question seule sur son port
+  source, la latence, les reemissions et les codes de retour restent justes
+  tant que la capture garde les 12 premiers octets du message DNS, ou ils
+  vivent (en IPv6, `-s 68` ne les garde pas). Plusieurs questions sur le
+  meme port ou sur la meme connexion TCP peuvent se lire mal. Trois formes
+  rejouees ou le verdict est faux :
+  - deux noms differents qui commencent pareil dans les octets captures,
+    poses depuis le meme port, le second 0,5 s ou plus apres le premier
+    encore sans reponse : ils se lisent comme une seule resolution reemise.
+    Le « pas de reponse » ou la lenteur du premier disparait, remplace par
+    une reponse apres reemission ou par une lenteur qui n'a pas eu lieu
+    (rejoue en Ethernet, SLL et SLL2, de `-s 68` a `-s 128` en IPv4 et de
+    `-s 80` a `-s 128` en IPv6) ;
+  - un repli TCP apres une reponse tronquee (TC) qui passe par une
+    connexion TCP/53 ouverte plus d'une seconde avant, quand la capture
+    garde moins de 12 octets du message DNS porte par TCP : le repli n'est
+    pas vu, et le verdict accuse « pas de repli TCP », RESEAU, code de
+    retour 1 (rejoue en IPv6 a `-s 80` et `-s 96`, en IPv4 a `-s 68`, et a
+    `-s 80` sous `-i any`) ;
+  - une connexion TCP/53 qui porte plusieurs echanges a la suite, dont une
+    reponse est coupee : la lecture du flux s'arrete a la coupe, et les
+    questions dont la reponse vient apres sortent « pas de reponse »,
+    RESEAU, code de retour 1 (rejoue a `-s 96` et `-s 128`).
+
+  `capture.sh -s 256` lit ces trois formes comme la capture entiere, tant
+  que chaque reponse portee par TCP tient dans 256 octets. Une reponse plus
+  longue reste coupee et la troisieme forme revient (rejoue avec une
+  reponse de 677 octets) : capturer alors les trames entieres
+  (`capture.sh -s 65535`).
 - `compare` est experimental : il apparie les segments par numero de
   sequence et longueur exacts. Entre deux machines reelles, le decoupage
   materiel (TSO, GSO, GRO) peut couper les memes octets differemment a

@@ -228,7 +228,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 772 automated tests, green on Linux, Windows and macOS
+- **Validated**: 797 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
   Linux kernel (netem, iptables, real sockets — `lab/`), plus the auditd join
@@ -276,14 +276,41 @@ the tool you imagine; real execution describes the one that exists.
   TCP/853 and looks like any other connection. If a host resolves over DoH,
   netverdict sees the TCP flow to the resolver and nothing about the names.
 - DNS answers are the first casualty of a tight snaplen: `tcpdump -s 96`
-  leaves 54 bytes of payload, enough for the header and a short question,
-  rarely enough for the answer records. Latency, retries and response codes
-  stay accurate (they live in the first 12 bytes); the resolved addresses do
-  not, so flows cannot be named. A name longer than about 35 characters is
-  cut as well: query and answer are then matched by their transaction ID,
-  and the verdict shows the beginning of the name followed by `...`. The
-  report says so instead of guessing: capture with `capture.sh -s 256` if
-  you want the names.
+  leaves 54 bytes of payload on Ethernet/IPv4, 48 over IPv4 and 28 over IPv6
+  under `tcpdump -i any` (SLL2 header), enough for the header and a short
+  question, rarely enough for the answer records. The resolved addresses are
+  lost, so flows cannot be named. A long name is cut as well, beyond 40
+  characters on Ethernet/IPv4, 34 over IPv4 and 14 over IPv6 under
+  `-i any`: query and answer are then matched by their transaction ID, and
+  the verdict shows the beginning of the name followed by `...`; when the
+  cut only takes the type, it shows as `?`. For a query alone on its source
+  port, latency, retries and response codes stay accurate as long as the
+  capture keeps the first 12 bytes of the DNS message, where they live
+  (over IPv6, `-s 68` does not keep them). Several queries on the same port
+  or the same TCP connection can be misread. Three replayed shapes where the
+  verdict is wrong:
+  - two different names that start the same within the captured bytes,
+    sent from the same port, the second one 0.5 s or more after the first,
+    still unanswered: they read as a single retried resolution. The first
+    one's "no answer" or slowness disappears, replaced by an answer after
+    retry or by a slowness that never happened (replayed on Ethernet, SLL and
+    SLL2, from `-s 68` to `-s 128` over IPv4 and from `-s 80` to `-s 128`
+    over IPv6);
+  - a TCP retry after a truncated answer (TC) that goes over a TCP/53
+    connection opened more than one second earlier, when the capture keeps
+    less than 12 bytes of the DNS message carried by TCP: the retry is not
+    seen, and the verdict blames "no TCP retry", NETWORK, exit code 1
+    (replayed over IPv6 at `-s 80` and `-s 96`, over IPv4 at `-s 68`, and
+    at `-s 80` under `-i any`);
+  - a TCP/53 connection carrying several exchanges in a row, one answer of
+    which is cut: reading the stream stops at the cut, and the queries
+    whose answer comes after it come out "no answer", NETWORK, exit code 1
+    (replayed at `-s 96` and `-s 128`).
+
+  `capture.sh -s 256` reads these three shapes like the full capture, as
+  long as each answer carried by TCP fits in 256 bytes. A longer answer is
+  still cut and the third shape comes back (replayed with a 677-byte
+  answer): capture whole frames then (`capture.sh -s 65535`).
 - `compare` is experimental: it matches segments by exact sequence number
   and length. Between two real hosts, segmentation offload (TSO, GSO, GRO)
   can cut the same bytes differently at each capture point, and `compare`

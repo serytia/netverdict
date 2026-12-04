@@ -378,6 +378,8 @@ def _cle(msg: DnsMsg) -> Optional[tuple]:
         # Le type, lui, est hors capture : A et AAAA du meme nom partagent
         # cette cle, build_resolutions les separe par l'identifiant.
         return (client, _NOM_COUPE + msg.qname_partial.lower())
+    # Nom entier, type coupe : le type vaut None, et A et AAAA du meme nom
+    # partagent cette cle ; build_resolutions les separe par l'identifiant.
     return (client, msg.qname.lower(), msg.qtype)
 
 
@@ -435,10 +437,10 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
     # la recruter), une resolution hors fenetre y reste mais ne recrute plus.
     ouvertes: dict[tuple, list[DnsResolution]] = {}
     # (client, port du client, txid) -> resolutions. Ne sert qu'a un cas : la
-    # question et sa reponse n'ont pas ete coupees au meme endroit, l'une se
-    # lit en entier et l'autre non, et leurs cles different. Une sous-interface
-    # VLAN suffit : `-i any -s 96` montre la question sans tag et la reponse
-    # avec, a quatre octets d'ecart.
+    # question et sa reponse n'ont pas ete coupees au meme endroit, l'une
+    # porte un nom ou un type que l'autre n'a pas, et leurs cles different.
+    # Une sous-interface VLAN suffit : `-i any -s 96` montre la question sans
+    # tag et la reponse avec, a quatre octets d'ecart.
     par_socket: dict[tuple, list[DnsResolution]] = {}
 
     for m in ordered:
@@ -462,20 +464,26 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
                             a.txid == m.txid and a.sport == m.dport
                             for a in c.attempts)), None)
             if res is None:
-                # Meme socket, meme txid, et un nom dont l'une des deux
-                # lectures est le debut de l'autre : c'est la reponse a cette
-                # question. Deux noms lus en entier et differents ne
-                # s'apparient jamais par ce chemin.
+                # Meme socket, meme txid, et deux lectures du meme nom dont
+                # l'une n'a pas le type : c'est la reponse a cette question.
+                # Une lecture coupee dans le nom n'a pas de type non plus, et
+                # son debut doit commencer l'autre lecture. Deux noms lus en
+                # entier et differents ne s'apparient jamais par ce chemin, ni
+                # deux types lus.
                 nom_m = m.qname or m.qname_partial
                 res = next((c for c in reversed(par_socket.get((k[0], m.dport, m.txid), []))
                             if c.response is None and nom_m is not None
-                            and (c.qname_truncated or m.qname is None)
+                            and (c.qtype is None or m.qtype is None)
                             and _noms_compatibles(c.qname, nom_m)), None)
                 if res is not None:
                     candidates = ouvertes.get(_cle(res.attempts[0]), [])
                     if m.qname is not None:
-                        # La reponse donne le nom entier : la resolution le prend.
-                        res.qname, res.qtype = m.qname, m.qtype
+                        # La reponse donne le nom entier : la resolution le
+                        # prend, et le type quand la reponse le porte. Un type
+                        # deja lu sur la question reste.
+                        res.qname = m.qname
+                        if m.qtype is not None:
+                            res.qtype = m.qtype
                         res.qname_truncated = False
             # PAS de repli « la plus recente ouverte » : quand la question a
             # ete vue, l'appariement exact reussit toujours (txid et port
@@ -514,7 +522,7 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
         # question qui n'en a AUCUN (autre socket, autre txid, quelques
         # millisecondes d'ecart) est une resolution concurrente.
         #
-        if m.qname is not None:
+        if m.qname is not None and m.qtype is not None:
             res = next((c for c in reversed(candidates)
                         if c.response is None
                         and m.ts - c.t_last_attempt <= NEW_RESOLUTION_GAP_S
@@ -522,6 +530,29 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
                                  for a in c.attempts)
                              or m.ts - c.t_last_attempt >= CONCURRENT_GAP_S)),
                        None)
+        elif m.qname is not None:
+            # Nom entier, type coupe : la coupe tombe sur l'octet nul qui finit
+            # le nom ou dans les deux octets du type (`tcpdump -s 96`, noms de
+            # 13 ou 14 caracteres en IPv6 sous `-i any`). La cle porte le nom
+            # mais pas le type : A et AAAA du meme nom s'y rangent ensemble.
+            # Le socket ne les separe pas, getaddrinfo pose les deux sur le
+            # meme a quelques microsecondes ; le prendre pour un lien faisait
+            # de deux resolutions saines une « reponse apres reemission »,
+            # RESEAU, code retour 1 (revue du 04/12/2026). L'identifiant, lui,
+            # les separe :
+            # - meme txid : la meme question rejouee, vers le meme serveur ou
+            #   le suivant, quel que soit l'ecart ;
+            # - sinon l'ecart d'un timeout, comme en capture entiere, sauf si
+            #   ce socket et ce txid ont deja servi : la question a ete
+            #   repondue et reposee telle quelle, c'est une resolution neuve.
+            recentes = [c for c in reversed(candidates)
+                        if c.response is None
+                        and m.ts - c.t_last_attempt <= NEW_RESOLUTION_GAP_S]
+            res = next((c for c in recentes
+                        if any(a.txid == m.txid for a in c.attempts)), None)
+            if res is None and not par_socket.get((k[0], m.sport, m.txid)):
+                res = next((c for c in recentes
+                            if m.ts - c.t_last_attempt >= CONCURRENT_GAP_S), None)
         else:
             # Nom coupe : la cle ne porte que le DEBUT du nom, et pas le type.
             # Deux questions rangees ici peuvent donc etre deux noms
@@ -629,7 +660,8 @@ class DnsSignals:
     answers_count: int = 0
     answers_str: str = ""
     # Le nom affiche est un debut de nom (snaplen) : `qname` finit par « ... »
-    # et `qtype` vaut « ? ».
+    # et `qtype` vaut « ? ». `qtype` vaut aussi « ? » quand le nom est entier
+    # et que la capture n'a coupe que le type.
     qname_truncated: bool = False
 
     def as_dict(self) -> dict:
@@ -655,7 +687,10 @@ def compute_dns_signals(res: DnsResolution,
         rep is not None and rep.capture_truncated)
     return DnsSignals(
         qname=res.qname,
-        qtype=qtype_name(res.qtype) or ("?" if res.qname_truncated else ""),
+        # Type inconnu parce que la capture l'a coupe (avec le nom, ou seul) :
+        # « ? », pas une chaine vide qui ne dit rien. Un nom coupe vient
+        # toujours d'un message coupe, donc `tronque` couvre les deux cas.
+        qtype=qtype_name(res.qtype) or ("?" if tronque else ""),
         qname_truncated=res.qname_truncated,
         client=res.client,
         # Celui qui a REPONDU, pas le premier interroge. Toutes les regles se
