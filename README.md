@@ -339,8 +339,8 @@ the tool you imagine; real execution describes the one that exists.
     query (SERVFAIL, no answer) is then lost: exit code 0 where the full
     capture gives 1. The other way round, when its own query is missing
     from the capture, a failure carried by the answer (SERVFAIL, NXDOMAIN,
-    TC) is put on the other query, which is healthy: exit code 1 where the
-    full capture gives 0;
+    TC without TCP retry) is put on the other query, which is healthy: exit
+    code 1 where the full capture gives 0;
   - a TCP retry after a truncated answer (TC) that goes over a TCP/53
     connection opened more than one second earlier, when the capture keeps
     less than 12 bytes of the DNS message carried by TCP: the retry is not
@@ -353,9 +353,11 @@ the tool you imagine; real execution describes the one that exists.
     their failures (SERVFAIL, NXDOMAIN) are lost: exit code 0 where the
     full capture gives 1. At the default snaplen of `capture.sh`
     (`-s 96`), this is the case of any query carried by TCP whose name is
-    longer than 4 characters over IPv4 (16 without TCP timestamps): only
-    the first exchange of a connection is read; over IPv6 with timestamps,
-    DNS carried by TCP is not read at all, with no warning.
+    longer than 4 characters over IPv4 (16 without TCP timestamps), and
+    whatever the name over IPv6 without timestamps or when two queries
+    share a segment: only the first exchange of a connection is read; over
+    IPv6 with timestamps, DNS carried by TCP is not read at all, with no
+    warning.
 
   When the capture does not even keep the first 12 bytes (IPv6 at
   `-s 68`), DNS is not read at all: no DNS rule applies (SERVFAIL,

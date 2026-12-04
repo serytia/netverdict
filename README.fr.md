@@ -403,8 +403,8 @@ imagine ; l'execution reelle decrit celui qui existe.
     panne de cette question (SERVFAIL, pas de reponse) est alors perdue :
     code de retour 0 la ou la capture entiere rend 1. A l'inverse, quand
     sa propre question manque a la capture, une panne que porte la reponse
-    (SERVFAIL, NXDOMAIN, TC) est mise sur l'autre question, saine : code
-    de retour 1 la ou la capture entiere rend 0 ;
+    (SERVFAIL, NXDOMAIN, TC sans repli TCP) est mise sur l'autre question,
+    saine : code de retour 1 la ou la capture entiere rend 0 ;
   - un repli TCP apres une reponse tronquee (TC) qui passe par une
     connexion TCP/53 ouverte plus d'une seconde avant, quand la capture
     garde moins de 12 octets du message DNS porte par TCP : le repli n'est
@@ -419,9 +419,10 @@ imagine ; l'execution reelle decrit celui qui existe.
     perdues : code de retour 0 la ou la capture entiere rend 1. Au snaplen
     par defaut de `capture.sh` (`-s 96`), c'est le cas de toute question
     portee par TCP des que le nom depasse 4 caracteres en IPv4 (16 sans
-    horodatages TCP) : seul le premier echange d'une connexion est lu ; en
-    IPv6 avec horodatages, le DNS porte par TCP n'est pas lu du tout, sans
-    avertissement.
+    horodatages TCP), et quel que soit le nom en IPv6 sans horodatages ou
+    quand deux questions partagent un segment : seul le premier echange
+    d'une connexion est lu ; en IPv6 avec horodatages, le DNS porte par TCP
+    n'est pas lu du tout, sans avertissement.
 
   Quand la capture ne garde meme pas les 12 premiers octets (IPv6 a
   `-s 68`), le DNS n'est pas lu du tout : aucune regle DNS ne s'applique
