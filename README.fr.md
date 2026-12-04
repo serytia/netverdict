@@ -275,7 +275,11 @@ Deux etages strictement separes, comme decodeurs/regles dans Wazuh :
    Chaque seuil est commente avec sa justification.
 
 Ajouter ses propres regles : `netverdict analyze ... --rules mes_regles.yaml`
-(meme format que `netverdict/rules/builtin.yaml`).
+(meme format que `netverdict/rules/builtin.yaml`). Le verdict d'un flux est
+celui de la regle de plus haute priorite qui s'applique (50 par defaut) ; a
+priorite egale, les regles integrees passent d'abord. « Transport sain » est
+a la priorite 10 : pour passer devant lui, une regle personnelle doit avoir
+11 ou plus.
 
 ## Plateformes
 
@@ -292,7 +296,7 @@ un avec les extras installes, un sur le paquet construit.
 
 ## Statut de validation
 
-- **Valide** : 767 tests automatises, verts sur Linux, Windows et macOS
+- **Valide** : 772 tests automatises, verts sur Linux, Windows et macOS
   (Python 3.11 a 3.13) et sous fuseau decale.
 - **Valide au kernel** : 8 scenarios de panne reproduits par un vrai noyau
   Linux (netem, iptables, vraies sockets — `lab/`), plus la jointure auditd
@@ -435,10 +439,11 @@ imagine ; l'execution reelle decrit celui qui existe.
   au-dela duquel une reponse arrivee est deja dite lente. Ses limites :
   - L'attente se mesure jusqu'au dernier paquet de la capture. Si rien n'y
     suit l'acquittement (capture filtree sur le seul flux, ou interface ou
-    ce flux est seul), elle se reduit au delai de cet acquittement, la ligne
-    n'apparait pas et le flux sort « transport sain » comme avant. Sur le
-    banc du 03/12/2026, la ligne apparait dans 6 des 11 prises d'une
-    application muette ; les 5 autres sont dans ce cas.
+    ce flux est seul), elle se reduit au delai de cet acquittement : la
+    ligne n'apparait pas, sauf si cet accuse a lui-meme tarde 500 ms ou
+    plus, et le flux sort « transport sain » comme avant. Sur le banc du
+    03/12/2026, la ligne apparait dans 6 des 11 captures d'une application
+    muette ; les 5 autres sont dans ce cas.
   - Un flux dont l'ouverture n'est pas dans la capture ne recoit pas cette
     ligne (22 des 24 flux ci-dessus).
   - Prise du cote du client, la capture ne dit pas si une reponse est partie
@@ -453,6 +458,10 @@ imagine ; l'execution reelle decrit celui qui existe.
     qui a tarde, la duree affichee le contient, et la preuve donne ce delai.
   - Deux captures recollees en un fichier : le trou entre elles est compte
     comme une attente.
+  - Une sonde de maintien d'un octet, emise par un client qui n'a encore
+    envoye aucune donnee, est prise pour un envoi : la ligne peut alors
+    apparaitre avec « 1 octets en tout ». Ce defaut de lecture est anterieur
+    a cette version.
 - Un palier de latence porte seulement par des segments envoyes seuls (un
   segment, rien d'autre en attente, acquitte tard) n'est pas signale : depuis
   un seul point de capture, un trajet qui s'allonge et un recepteur qui

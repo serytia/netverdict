@@ -107,8 +107,9 @@ def _echanges_courts(cote, renvois=(7,), dsack=True, tours=20, c0=1000, s0=5000,
     apres l'avoir emise ; le client acquitte, et signale par un DSACK qu'il a
     recu ces octets deux fois. `cote` = le point de capture : cote serveur,
     l'accuse arrive apres le depart du renvoi ; cote client, il part avant
-    l'arrivee du renvoi. `bloc` impose le bloc DSACK du client. `dsack` : vrai,
-    faux, ou les tours dont le renvoi est declare recu en double."""
+    l'arrivee du renvoi. `bloc` impose le bloc DSACK du client, ou la liste de
+    ses blocs SACK. `dsack` : vrai, faux, ou les tours dont le renvoi est
+    declare recu en double."""
     port = 50100
     trames = _ouverture(0.0, port, c0, s0)
     c, s = c0 + 1, s0 + 1
@@ -116,7 +117,7 @@ def _echanges_courts(cote, renvois=(7,), dsack=True, tours=20, c0=1000, s0=5000,
         t = 1.0 + 0.3 * k
         fin = s + 2000
         avec = dsack if isinstance(dsack, bool) else k in dsack
-        signale = [bloc or (s + 1228, fin)] if avec else ()
+        signale = (bloc if isinstance(bloc, list) else [bloc or (s + 1228, fin)]) if avec else ()
         if cote == "serveur":
             trames += [_c(t, port, PA, c, s, 200), _s(t + 0.0003, port, PA, s, c + 200, 2000)]
             if k in renvois:
@@ -229,6 +230,20 @@ def test_un_dsack_qui_nomme_d_autres_octets_ne_dit_rien_du_renvoi(tmp_path, caps
     code, _, (flux,) = _analyse(tmp_path, trames, capsys)
     assert (flux["signals"]["retrans_total"], flux["signals"].get("retrans_inutiles", 0)) == (1, 0)
     assert (code, flux["verdict"]) == (1, "AMBIGU")
+
+
+def test_un_premier_bloc_qui_deborde_du_second_n_est_pas_un_dsack(tmp_path, capsys):
+    """RFC 2883 : le premier bloc dit un doublon s'il est SOUS l'accuse ou
+    CONTENU dans le second. Un bloc qui commence dans le second mais en
+    deborde ne dit pas que ces octets etaient deja recus : le renvoi n'est pas
+    declare recu en double, et le flux garde son alerte (relecture du
+    04/12/2026)."""
+    s7 = 5001 + 2000 * 7
+    blocs = [(s7 + 1228, s7 + 2400), (s7 + 1000, s7 + 2000)]
+    code, _, (flux,) = _analyse(tmp_path, _echanges_courts("client", bloc=blocs), capsys)
+    s = flux["signals"]
+    assert (s["retrans_total"], s["retrans_inutiles"]) == (1, 0)
+    assert (code, *_regle(flux)) == (1, "AMBIGU", "fallback-ambigu")
 
 
 def test_un_dsack_partiel_ne_dit_rien_du_renvoi(tmp_path, capsys):
@@ -448,6 +463,9 @@ def test_la_capture_du_lab_prise_sous_gigue_garde_son_alerte():
     # Premier bloc contenu dans le second : doublon au-dessus d'un trou.
     (b"\x01\x01\x05\x12" + struct.pack(">IIII", 300, 400, 300, 600), 200, (300, 400)),
     (b"\x01\x01\x05\x12" + struct.pack(">IIII", 300, 400, 700, 900), 200, None),
+    # Premier bloc qui commence dans le second mais en deborde : ce n'est pas
+    # un doublon au sens de RFC 2883.
+    (b"\x01\x01\x05\x12" + struct.pack(">IIII", 300, 700, 250, 600), 200, None),
     # Horodatages devant, comme sur le fil.
     (b"\x01\x01\x08\x0a" + b"\x00" * 8 + b"\x01\x01\x05\x0a" + struct.pack(">II", 100, 200), 200, (100, 200)),
     # Aucun bloc, options vides, option coupee, longueur absurde.
@@ -586,7 +604,7 @@ def _envoi_muet(avant=0, octets=317, ack_ms=0.1):
     return trames, t, c + octets, s
 
 
-@pytest.mark.parametrize("avant", [0, 3])
+@pytest.mark.parametrize("avant", [0, 1, 3])
 def test_l_envoi_sans_reponse_est_dit_sans_devenir_une_alerte(tmp_path, capsys, avant):
     trames, t, _, _ = _envoi_muet(avant)
     code, par_port, _ = _analyse(tmp_path, trames + _flux_temoin(t + 6.0), capsys)
@@ -602,7 +620,7 @@ def test_l_envoi_sans_reponse_est_dit_sans_devenir_une_alerte(tmp_path, capsys, 
     # « 0 echange repondu, reponse la plus lente n/a ms » ne se lisait pas.
     assert "n/a" not in preuve
     assert ("aucun echange repondu" if avant == 0
-            else "3 echange(s) repondu(s), reponse la plus lente 12 ms") in preuve
+            else "%d echange(s) repondu(s), reponse la plus lente 12 ms" % avant) in preuve
     assert code == 0
 
 
@@ -723,6 +741,17 @@ def test_l_abandon_du_client_borne_l_attente(tmp_path, capsys):
     assert flux["signals"]["envoi_sans_reponse_ms"] == pytest.approx(7000, abs=1)
     assert flux["signals"]["envoi_sans_reponse_fin"] == "client"
     assert (code, flux["matches"][0]["rule"]) == (0, "envoi-sans-reponse")
+
+
+def test_de_deux_fermetures_la_premiere_borne_l_attente(tmp_path):
+    # Le client ferme a sept secondes, le serveur deux secondes plus tard :
+    # l'attente s'arrete a la premiere fermeture, et c'est elle qui est nommee.
+    trames, t, c, s = _envoi_muet()
+    trames += [_c(t + 7.0, 50300, TH_FIN | TH_ACK, c, s), _s(t + 7.0002, 50300, TH_ACK, s, c + 1),
+               _s(t + 9.0, 50300, TH_FIN | TH_ACK, s, c + 1), _c(t + 9.0002, 50300, TH_ACK, c + 1, s + 1)]
+    sig = [x for x in _signaux(tmp_path, trames + _flux_temoin(t + 60.0)) if x.cport == 50300][0]
+    assert sig.envoi_sans_reponse_ms == pytest.approx(7000, abs=1)
+    assert sig.envoi_sans_reponse_fin == "client"
 
 
 def test_la_fermeture_du_serveur_borne_l_attente(tmp_path):
@@ -976,6 +1005,12 @@ def _pannes_hors_compte():
         "synack-reemis": (base + [_s(0.2, _PORT, TH_SYN | TH_ACK, 5000, 1001)], 1),
         # Le FIN du serveur repart trois fois, jamais acquitte.
         "fin-jamais-acquitte": (base + [_s(t + d, _PORT, TH_FIN | TH_ACK, s, c) for d in (0, 0.2, 0.6, 1.4)], 3),
+        # La derniere reponse porte le FIN ; l'accuse de ce FIN se perd, et il
+        # repart seul trois fois, a la position qui SUIT ces donnees.
+        "fin-porte-par-des-donnees-puis-reemis-seul": (
+            base + [_c(t, _PORT, PA, c, s, 200), _s(t + 0.0003, _PORT, PA | TH_FIN, s, c + 200, 2000),
+                    _c(t + 0.0015, _PORT, TH_ACK, c + 200, s + 2000)]
+            + [_s(t + d, _PORT, TH_FIN | TH_ACK, s + 2000, c + 200) for d in (0.2, 0.6, 1.4)], 3),
         # Chemin mort : le dernier octet du client repart trois fois.
         "dernier-octet-jamais-acquitte": (base + [_c(t + d, _PORT, PA, c, s, 1) for d in (0, 0.2, 0.6, 1.4)], 3),
         # Pair disparu : trois sondes de maintien sans reponse.

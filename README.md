@@ -208,7 +208,10 @@ Two strictly separated stages, like decoders/rules in Wazuh:
    threshold is commented with its justification.
 
 Add your own rules: `netverdict analyze ... --rules my_rules.yaml`
-(same format as `netverdict/rules/builtin.yaml`).
+(same format as `netverdict/rules/builtin.yaml`). A flow's verdict is that of
+the highest-priority rule that applies (50 by default); at equal priority,
+built-in rules come first. "Healthy transport" has priority 10: to rank
+ahead of it, a custom rule needs 11 or more.
 
 ## Platforms
 
@@ -225,7 +228,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 767 automated tests, green on Linux, Windows and macOS
+- **Validated**: 772 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
   Linux kernel (netem, iptables, real sockets — `lab/`), plus the auditd join
@@ -374,8 +377,9 @@ the tool you imagine; real execution describes the one that exists.
   - The wait is measured up to the last packet of the capture. If nothing
     follows the acknowledgement there (capture filtered on that single flow,
     or an interface where that flow is alone), it comes down to that
-    acknowledgement's delay, the line does not appear and the flow comes out
-    as "healthy transport" as before. On the 2026-12-03 bench, the line
+    acknowledgement's delay: the line does not appear, unless that
+    acknowledgement itself took 500 ms or more, and the flow comes out as
+    "healthy transport" as before. On the 2026-12-03 bench, the line
     appears in 6 of the 11 captures of a silent application; the other 5 are
     in that case.
   - A flow whose opening is not in the capture does not get this line (22 of
@@ -392,6 +396,9 @@ the tool you imagine; real execution describes the one that exists.
     the evidence gives that delay.
   - Two captures merged into one file: the gap between them is counted as a
     wait.
+  - A one-byte keep-alive probe, sent by a client that has not sent any data
+    yet, is taken for a send: the line may then appear with "1 bytes in
+    all". That reading flaw predates this version.
 - A latency plateau carried only by segments sent alone (one segment,
   nothing else outstanding, acknowledged late) is not flagged: from a single
   capture point, a path that got slower and a receiver delaying its ACKs
