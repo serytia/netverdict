@@ -102,6 +102,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "fr": " ({n} mesures exclues pour ACK avec donnees ou FIN dans ce flux)",
         "en": " ({n} samples excluded for ACKs carrying data or FIN in this flow)",
     },
+    "retrans.dsack.seul": {
+        "fr": " ; ce taux tient a 1 seul renvoi sur tout le flux, et le pair a declare avoir recu ces octets en double (DSACK) : tolere. La capture ne dit pas si l'original, ou son accuse, s'etait perdu",
+        "en": " ; that rate comes from a single resend on the whole flow, and the peer reported those bytes as received twice (DSACK): tolerated. The capture does not say whether the original, or its acknowledgement, was lost",
+    },
+    "retrans.dsack": {
+        "fr": " ; renvois que le pair a declares recus en double (DSACK) : {n} sur {total}",
+        "en": " ; resends the peer reported as received twice (DSACK): {n} of {total}",
+    },
 
     # ------------------------------------------------------------- report.py
     "report.header": {
@@ -297,6 +305,10 @@ STRINGS: dict[str, dict[str, str]] = {
     "report.healthy_flows": {
         "fr": "[{label}] {n} conversation(s) au transport sain",
         "en": "[{label}] {n} conversation(s) with healthy transport",
+    },
+    "report.healthy_single_dsack": {
+        "fr": "    dont {n} avec un seul renvoi, que le pair a declare avoir recu en double (DSACK) ; detail avec --json",
+        "en": "    of which {n} with a single resend, which the peer reported as received twice (DSACK); details with --json",
     },
     "report.silent_flows": {
         "fr": "{n} conversation(s) anodine(s) (trop peu de trafic pour juger)",

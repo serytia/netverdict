@@ -496,7 +496,10 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
         if fv.primary is None:
             silent += 1
             continue
-        if fv.verdict == "RAS":
+        # Une conversation saine est agregee dans la ligne finale, SAUF si sa
+        # regle porte un fait a dire (Rule.notice) : elle s'affiche alors comme
+        # un verdict, apres les alertes, dans la limite de --top.
+        if fv.verdict == "RAS" and not fv.primary.rule.notice:
             ras_flows.append(fv)
             continue
         if shown >= top:
@@ -592,13 +595,23 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
         render_scans(timeline, con, top=top, lang=lang)
 
     hidden = sum(1 for fv in ordered
-                 if fv.primary and fv.verdict != "RAS") - shown
+                 if fv.primary and (fv.verdict != "RAS"
+                                    or fv.primary.rule.notice)) - shown
     if hidden > 0:
         con.print(Text(t("report.hidden_flows", lang, n=hidden), style="dim"))
     if ras_flows:
         con.print(Text(t("report.healthy_flows", lang,
                          label=verdict_label("RAS", lang), n=len(ras_flows)),
                        style="green"))
+        # Un flux dont le seul renvoi a ete declare recu en double par le pair
+        # reste sain (regle `clean`). L'ecran ne doit pas le fondre sans un
+        # mot dans la ligne ci-dessus : la preuve, elle, n'est qu'en JSON.
+        dsack_seul = sum(1 for fv in ras_flows
+                         if fv.signals.retrans_total == 1
+                         and fv.signals.retrans_inutiles == 1)
+        if dsack_seul:
+            con.print(Text(t("report.healthy_single_dsack", lang, n=dsack_seul),
+                           style="dim"))
     if silent:
         con.print(Text(t("report.silent_flows", lang, n=silent), style="dim"))
     con.print()

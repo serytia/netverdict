@@ -375,7 +375,49 @@ imagine ; l'execution reelle decrit celui qui existe.
   scenario `jitter` du laboratoire (8 requetes HTTP courtes sous `netem delay
   60ms 50ms`) est dans ce cas et n'est plus signale en latence. Les versions
   jusqu'a 0.9.0 le signalaient en comparant les deux sens du trajet, ce qui
-  accusait aussi tout lien lent mais stable.
+  accusait aussi tout lien lent mais stable. Un de ses huit flux sortait
+  encore AMBIGU pour un seul renvoi, que le client declarait avoir recu en
+  double (DSACK) : ce renvoi est maintenant tolere (point suivant), et la
+  capture entiere sort en code 0.
+- Un renvoi que le pair declare avoir recu en double (DSACK, RFC 2883) reste
+  compte comme une retransmission, mais il est aussi compte a part
+  (`retrans_inutiles`) et le rapport le dit. Deux effets. Les verdicts de
+  perte et l'alerte de repli affichent combien de leurs renvois sont dans ce
+  cas : proche du total, c'est la signature d'accuses qui tardent ou se
+  perdent sur le chemin de retour, ou d'un chemin qui desordonne ou duplique,
+  plutot que d'un lien qui perd dans le sens du renvoi. Et un flux dont le
+  SEUL renvoi est dans ce cas reste un transport sain, avec une preuve qui le
+  dit : sur un echange court, ce seul renvoi depassait le seuil de 1 % et
+  faisait sortir un flux sain en alerte (15 captures saines sur les 486 du
+  banc du 03/12/2026). C'est une tolerance, pas une preuve, et elle s'arrete
+  a un renvoi. Un DSACK etablit que le pair a recu ces octets deux fois, pas
+  que l'original etait arrive a temps : un accuse en retard, un accuse perdu
+  sur le retour, un paquet double par le reseau, et une perte reparee par un
+  renvoi que le reseau double, donnent le meme DSACK, et une capture ne les
+  separe pas. A partir de deux renvois, le flux est juge comme avant. Deux
+  limites de lecture : a `-s 96`, le bloc DSACK d'un paquet IPv6 qui porte
+  aussi l'horodatage est coupe et n'est pas vu (`capture.sh -s 256` le
+  garde) ; seuls les 256 derniers renvois de chaque sens sont rapproches
+  d'un DSACK.
+- Un envoi du client que le serveur acquitte et auquel il ne repond pas n'est
+  PAS une alerte. Le flux sort « Transport sain ; le dernier envoi du client
+  est reste sans reponse », code de sortie 0, avec la duree de l'attente et ce
+  qui l'a bornee (fin de la capture, fermeture par le client ou par le
+  serveur). Le rapport console l'affiche avec sa preuve au lieu de le fondre
+  dans la ligne des conversations saines. Dans une capture, une application
+  muette, un long-poll en cours et un message qui n'attend pas de reponse ont
+  la meme forme : sur deux ecoutes de serveurs en service, 24 flux sur 217
+  finissaient sur un envoi acquitte, reste au moins 500 ms sans reponse quand
+  la capture s'est arretee. La ligne apparait a partir de 500 ms, le seuil
+  au-dela duquel une reponse arrivee est deja dite lente. Trois limites.
+  L'attente se mesure jusqu'au dernier paquet de la capture : si rien n'y
+  suit l'acquittement (capture filtree sur le seul flux, ou interface ou ce
+  flux est seul), aucune attente n'est mesuree et le flux sort « transport
+  sain » comme avant. Sur le banc du 03/12/2026, la ligne apparait dans 6 des
+  11 prises d'une application muette ; les 5 autres sont dans ce cas. Un flux
+  dont l'ouverture n'est pas dans la capture ne recoit pas cette ligne (22
+  des 24 flux ci-dessus). Enfin, prise du cote du client, la capture ne dit
+  pas si une reponse est partie du serveur et s'est perdue en route.
 - Un palier de latence porte seulement par des segments envoyes seuls (un
   segment, rien d'autre en attente, acquitte tard) n'est pas signale : depuis
   un seul point de capture, un trajet qui s'allonge et un recepteur qui

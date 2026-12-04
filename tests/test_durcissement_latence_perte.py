@@ -202,7 +202,14 @@ class TestCongestionAnnonceeSurDesAcquittementsDifferes:
         assert all(s.rtt_ms_p50 >= 20 and s.rtt_ratio_p50_min == 1 for s in sigs)
         assert not any(s.rtt_haut_porte_par_ack_purs for s in sigs)
         assert all(m.rule.id != "rtt-degraded" for fv in verdicts for m in fv.matches)
-        assert sum(fv.verdict == "AMBIGU" for fv in verdicts) == 1
+        # Le huitieme flux sortait AMBIGU pour un renvoi : la fin de la reponse,
+        # repartie 31 ms apres son emission. Le client a declare l'avoir recue
+        # en double (DSACK) et c'est le seul renvoi du flux : il est tolere, le
+        # flux ne porte plus d'alerte (correction du banc du 03/12/2026). Le
+        # renvoi reste compte.
+        assert sum(fv.verdict == "AMBIGU" for fv in verdicts) == 0
+        assert [s.retrans_inutiles for s in sigs] == [0] * 7 + [1]
+        assert [s.retrans_total for s in sigs] == [0] * 7 + [1]
 
     def test_le_reseau_n_est_plus_accuse_sous_un_verdict_HOTE(self, regles):
         """Le defaut se voit aussi sans rien fabriquer, sur la capture de

@@ -313,7 +313,50 @@ the tool you imagine; real execution describes the one that exists.
   `jitter` scenario (8 short HTTP requests under `netem delay 60ms 50ms`) is
   in that case and is no longer flagged on latency. Versions up to 0.9.0
   flagged it by comparing the two directions of the path, which also blamed
-  any slow but stable link.
+  any slow but stable link. One of its eight flows still came out AMBIGUOUS
+  because of a single resend, which the client reported as received twice
+  (DSACK): that resend is now tolerated (next item), and the whole capture
+  exits with code 0.
+- A resend that the peer reports as received twice (DSACK, RFC 2883) is still
+  counted as a retransmission, but it is also counted separately
+  (`retrans_inutiles`) and the report says so. Two effects. Loss verdicts and
+  the fallback alert show how many of their resends are in that case: close
+  to the total, it is the signature of acknowledgements that are late or lost
+  on the return path, or of a path that reorders or duplicates, rather than
+  of a link losing packets in the direction of the resend. And a flow whose
+  ONLY resend is in that case stays a healthy transport, with evidence that
+  says so: on a short exchange, that single resend exceeded the 1 % threshold
+  and pushed a healthy flow into an alert (15 healthy captures out of the 486
+  of the 2026-12-03 bench). It is a tolerance, not a proof, and it stops at
+  one resend. A DSACK establishes that the peer received those bytes twice,
+  not that the original had arrived in time: a late acknowledgement, an
+  acknowledgement lost on the return path, a packet duplicated by the
+  network, and a loss repaired by a resend that the network duplicates, all
+  produce the same DSACK, and a capture cannot tell them apart. From two
+  resends on, the flow is judged as before. Two reading limits: at `-s 96`,
+  the DSACK block of an IPv6 packet that also carries timestamps is cut off
+  and is not seen (`capture.sh -s 256` keeps it); only the last 256 resends
+  of each direction are matched against a DSACK.
+- A send from the client that the server acknowledges and never answers is NOT
+  an alert. The flow comes out as "Healthy transport; the client's last send
+  got no reply", exit code 0, with how long the wait lasted and what bounded
+  it (end of the capture, close by the client or by the server). The console
+  report shows it with its evidence instead of folding it into the
+  healthy-conversations line. In a capture, a silent application, a long-poll
+  in progress and a message that expects no reply look the same: on two
+  captures of servers in normal service, 24 flows out of 217 ended on an
+  acknowledged send that had been waiting at least 500 ms for a reply when
+  the capture stopped. The line appears from 500 ms, the threshold beyond
+  which a reply that did arrive is already called slow. Three limits. The
+  wait is measured up to the last packet of the capture: if nothing follows
+  the acknowledgement there (capture filtered on that single flow, or an
+  interface where that flow is alone), no wait is measured and the flow comes
+  out as "healthy transport" as before. On the 2026-12-03 bench, the line
+  appears in 6 of the 11 captures of a silent application; the other 5 are in
+  that case. A flow whose opening is not in the capture does not get this
+  line (22 of the 24 flows above). Finally, taken on the client side, the
+  capture does not say whether a reply left the server and was lost on the
+  way.
 - A latency plateau carried only by segments sent alone (one segment,
   nothing else outstanding, acknowledged late) is not flagged: from a single
   capture point, a path that got slower and a receiver delaying its ACKs

@@ -62,7 +62,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         return 2
 
     flows = build_flows(cap)
-    signals = [compute_signals(fl) for fl in flows]
+    signals = [compute_signals(fl, cap.t_fin_fiable) for fl in flows]
     verdicts = evaluate(signals, rules, lang)
 
     # Etage DNS. Les flux TCP vers le port 53 sont passes au constructeur de

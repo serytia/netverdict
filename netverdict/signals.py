@@ -11,6 +11,7 @@ les noms sont stables et courts.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from typing import NamedTuple, Optional
 
@@ -161,6 +162,33 @@ class FlowSignals:
     # lire le sens des retransmissions comme l'endroit de la perte, et designe
     # le mauvais cote du reseau.
     retrans_deja_acquittees: int = 0
+    # RENVOIS QUE LE PAIR DECLARE AVOIR RECUS EN DOUBLE. Quand un recepteur
+    # recoit des octets qu'il avait deja, il le dit : son accuse suivant porte
+    # un bloc DSACK (RFC 2883) qui nomme ces octets. On compte ici les renvois
+    # de ce flux qu'un tel bloc couvre EN ENTIER, FIN compris.
+    #
+    # Ces renvois RESTENT comptes dans retrans_total, retrans_rate et
+    # retrans_events. Ce que le DSACK etablit : le pair a recu ces octets
+    # deux fois. Ce qu'il n'etablit pas : que l'exemplaire d'origine etait
+    # arrive a temps. Un accuse en retard, un accuse perdu sur le retour, un
+    # paquet double par le reseau, et meme une vraie perte reparee par un
+    # renvoi que le reseau double, donnent le meme DSACK. Une premiere version
+    # retirait des comptes les renvois de fin de rafale ainsi refutes ; deux
+    # relectures adverses (04/12/2026) ont construit des captures ou huit
+    # accuses perdus sur trente, ou cinq vraies pertes, ressortaient
+    # « transport sain ». Depuis une capture, rien ne separe ces cas.
+    #
+    # Le champ sert donc a deux choses, et a elles seules :
+    #   - les verdicts de perte disent combien de leurs renvois sont dans ce
+    #     cas (signature d'un chemin qui desordonne, duplique ou retarde par
+    #     a-coups plutot qu'il ne perd) ;
+    #   - un flux dont le SEUL renvoi est dans ce cas n'est pas sorti du
+    #     transport sain pour si peu (regle `clean`, qui le dit dans sa
+    #     preuve). Mesure sur trafic reel, banc du 03/12/2026, verite prise
+    #     aux noyaux des deux bouts : sur un echange court, ce seul renvoi
+    #     depassait 1 % de « pertes » et faisait sortir un flux sain du
+    #     verdict de transport sain.
+    retrans_inutiles: int = 0
 
     # Latence sur la seule jambe retenue (point de capture <-> client ou serveur).
     rtt_ms_min: Optional[float] = None
@@ -265,6 +293,35 @@ class FlowSignals:
 
     # Comportement applicatif
     exchanges: int = 0
+    # DERNIER ENVOI DU CLIENT RESTE SANS REPONSE. Le client a envoye des
+    # octets, le serveur les a acquittes, et aucune donnee n'est revenue : ni
+    # avant la fin de la capture, ni avant qu'un des deux cotes ferme. Les
+    # regles de lenteur mesurent le delai d'une reponse ARRIVEE ; celle qui
+    # n'arrive pas n'avait aucun champ, et le flux sortait « transport sain :
+    # le probleme n'est pas dans cette conversation » devant une application
+    # muette (banc du 03/12/2026, onze prises sur onze).
+    #
+    # None tant que rien ne prouve la livraison (envoi non acquitte), ou quand
+    # la derniere donnee NEUVE du flux vient du serveur. La duree court du
+    # dernier octet NEUF emis par le client jusqu'a la premiere fermeture (FIN
+    # ou RST, d'un cote ou de l'autre) ou, a defaut, jusqu'a la fin de la
+    # capture. Un renvoi d'octets deja emis n'ouvre ni ne ferme rien : la
+    # copie d'une requete n'est pas un nouvel envoi, la copie d'une ancienne
+    # reponse n'est pas une reponse.
+    #
+    # CE CHAMP NE PORTE AUCUNE ALERTE, et c'est mesure : sur deux ecoutes de
+    # serveurs reels, 24 flux sur 217 finissent sur un tel envoi, reste au
+    # moins 500 ms sans reponse (attente longue voulue, message de maintien de
+    # session, collecteur qui n'attend pas de reponse). Une absence ne designe
+    # personne.
+    envoi_sans_reponse_ms: Optional[float] = None
+    envoi_sans_reponse_octets: int = 0
+    # Delai entre le dernier octet de cet envoi et l'acquittement du serveur
+    # qui le couvre : la preuve que le reseau a livre.
+    envoi_sans_reponse_ack_ms: Optional[float] = None
+    # Ce qui a borne l'attente : "capture" (elle s'arrete, l'attente durait
+    # encore), "client" ou "server" (celui qui a ferme le premier).
+    envoi_sans_reponse_fin: str = ""
     ttfb_ms_p50: Optional[float] = None
     ttfb_ms_p95: Optional[float] = None
     ttfb_ms_max: Optional[float] = None
@@ -417,7 +474,45 @@ def _jambe_retenue(serveur: Optional[_StatsRtt],
     return ("client", client) if preferer_client else ("server", serveur)
 
 
-def compute_signals(fl: Flow) -> FlowSignals:
+# Un DSACK suit de pres le renvoi qu'il designe. On ne garde que les derniers
+# renvois de chaque sens : sur un transfert qui en compte des milliers, les
+# parcourir tous a chaque DSACK couterait le carre de leur nombre.
+_DSACK_PROFONDEUR = 256
+
+
+class _Renvoi:
+    """Un renvoi compte, garde le temps de savoir si le pair le declare recu
+    en double (voir _refuter)."""
+
+    __slots__ = ("seq", "etendue", "refute")
+
+    def __init__(self, seq: int, etendue: int) -> None:
+        self.seq = seq
+        # Fin de ce que le renvoi occupe en numeros de sequence : un FIN
+        # compte pour un. Un DSACK qui s'arrete avant ne couvre pas le FIN :
+        # le pair ne l'avait donc pas encore, et le renvoi a livre quelque
+        # chose.
+        self.etendue = etendue
+        self.refute = False
+
+
+def _refuter(sig: "FlowSignals", renvois, bloc: tuple[int, int]) -> None:
+    """Le pair declare avoir recu en double les octets `bloc` : compte le
+    renvoi le plus recent que ce bloc couvre EN ENTIER, FIN compris. Un
+    recouvrement partiel ne dit rien du reste, qui a pu combler un vrai trou.
+    Un renvoi n'est compte qu'une fois."""
+    debut, fin = bloc
+    for r in reversed(renvois):
+        if not r.refute and seq_le(debut, r.seq) and seq_le(r.etendue, fin):
+            r.refute = True
+            sig.retrans_inutiles += 1
+            return
+
+
+def compute_signals(fl: Flow, t_fin: Optional[float] = None) -> FlowSignals:
+    """Signaux d'un flux. `t_fin` est la fin de la capture (dernier paquet lu,
+    tous protocoles confondus) : elle seule permet de dire combien de temps un
+    envoi est reste sans reponse quand le flux lui-meme n'a plus rien emis."""
     sig = FlowSignals(client=fl.client, server=fl.server,
                       cport=fl.cport, sport=fl.sport,
                       direction_confident=fl.direction_confident,
@@ -528,6 +623,9 @@ def compute_signals(fl: Flow) -> FlowSignals:
             self.repere_pose: bool = False
             self.repere_reprise: Optional[int] = None
             self.reprise: bool = False
+            # Derniers renvois comptes de ce sens, du plus ancien au plus
+            # recent (voir _refuter).
+            self.renvois: deque[_Renvoi] = deque(maxlen=_DSACK_PROFONDEUR)
 
     c2s, s2c = _Dir(), _Dir()
 
@@ -536,6 +634,14 @@ def compute_signals(fl: Flow) -> FlowSignals:
     last_c2s_data_ts: Optional[float] = None
     last_c2s_seq_end: Optional[int] = None
     block_ack_measured = False
+    # Dernier envoi du client : ses octets neufs, l'instant du dernier, celui
+    # ou le serveur l'a acquitte en entier, et la premiere fermeture qui l'a
+    # suivi (voir envoi_sans_reponse_ms).
+    octets_envoi = 0
+    envoi_ouvert = False
+    t_envoi: Optional[float] = None
+    t_ack_envoi: Optional[float] = None
+    cloture_envoi: Optional[tuple[float, bool]] = None
 
     data_bidir_seen_c2s = False
     data_bidir_seen_s2c = False
@@ -621,6 +727,7 @@ def compute_signals(fl: Flow) -> FlowSignals:
                 else:
                     seg_max_after_frag = max(seg_max_after_frag, p.payload_len)
             seq_end = seq_add(p.seq, p.payload_len)
+            octets_neufs = 0
             if (frag_ts is not None and op.from_client == frag_from_client
                     and p.ts > frag_ts and premier_seq_end_apres_frag is None):
                 premier_seq_end_apres_frag = seq_end
@@ -648,6 +755,10 @@ def compute_signals(fl: Flow) -> FlowSignals:
                     if not me.retrans_open:
                         sig.retrans_events += 1
                         me.retrans_open = True
+                    # Garde pour le cas ou le pair le declarerait recu en
+                    # double (voir retrans_inutiles).
+                    me.renvois.append(_Renvoi(
+                        p.seq, seq_add(seq_end, 1) if p.fin else seq_end))
                     me.retrans_par_seq.setdefault(seq_end, []).append(p.ts)
                     # La reprise est a reprouver a chaque renvoi : elle sera
                     # acquise quand le pair acquittera au-dela d'ou il en etait
@@ -675,6 +786,12 @@ def compute_signals(fl: Flow) -> FlowSignals:
                 else:
                     sig.data_pkts_s2c += 1
                     sig.bytes_s2c += p.payload_len
+                # Octets NEUFS de ce segment : il peut recouvrir en partie
+                # des octets deja emis.
+                octets_neufs = p.payload_len
+                if (me.max_seq_end is not None
+                        and not seq_le(me.max_seq_end, p.seq)):
+                    octets_neufs = (seq_end - me.max_seq_end) & (_MOD - 1)
                 me.pending[seq_end] = p.ts
                 me.max_seq_end = seq_end
                 me.t_max_seq = p.ts
@@ -694,6 +811,19 @@ def compute_signals(fl: Flow) -> FlowSignals:
                     if talk_state != "client":
                         talk_state = "client"
                         block_ack_measured = False
+                    if not is_old_data:
+                        # Seuls des octets NEUFS ouvrent ou prolongent un
+                        # envoi : la copie tardive d'une requete deja servie
+                        # n'en est pas un.
+                        if not envoi_ouvert:
+                            envoi_ouvert = True
+                            octets_envoi = 0
+                        octets_envoi += octets_neufs
+                        t_envoi = p.ts
+                        # Un octet neuf reste a acquitter, et rien n'a encore
+                        # ferme derriere lui.
+                        t_ack_envoi = None
+                        cloture_envoi = None
                     last_c2s_data_ts = p.ts
                     last_c2s_seq_end = seq_end
                     if first_c2s_seq_end is None:
@@ -706,6 +836,10 @@ def compute_signals(fl: Flow) -> FlowSignals:
                         ttfb_samples.append((p.ts - last_c2s_data_ts) * 1000.0)
                         attentes.append((last_c2s_data_ts, p.ts))
                     talk_state = "server"
+                    # Seules des donnees NEUVES du serveur referment l'envoi :
+                    # la copie d'une ancienne reponse n'en est pas une.
+                    if not is_old_data:
+                        envoi_ouvert = False
 
         # ---- ACKs : echantillons RTT, dup acks, ack-delay serveur ------------
         if p.ack_flag and not p.syn and not p.rst:
@@ -720,6 +854,16 @@ def compute_signals(fl: Flow) -> FlowSignals:
                                       or not seq_le(p.ack,
                                                     other.repere_reprise)):
                 other.reprise = True
+
+            # Le pair dit avoir recu des octets en double.
+            if p.dsack is not None:
+                _refuter(sig, other.renvois, p.dsack)
+
+            # Le serveur acquitte le dernier envoi du client en entier.
+            if (not op.from_client and envoi_ouvert
+                    and t_ack_envoi is None and c2s.max_seq_end is not None
+                    and seq_le(c2s.max_seq_end, p.ack)):
+                t_ack_envoi = p.ts
 
             # RTT : cet ACK couvre-t-il des segments en attente du sens oppose ?
             covered = [se for se in other.pending if seq_le(se, p.ack)]
@@ -791,6 +935,8 @@ def compute_signals(fl: Flow) -> FlowSignals:
         # ---- Cloture ---------------------------------------------------------
         if p.fin:
             me.fin_ts = me.fin_ts or p.ts
+        if (p.fin or p.rst) and envoi_ouvert and cloture_envoi is None:
+            cloture_envoi = (p.ts, op.from_client)
         if p.rst and rst_info is None:
             # « En plein travail » = la session etait etablie ET du trafic
             # applicatif circulait, dans UN sens au moins. Exiger des donnees
@@ -852,6 +998,20 @@ def compute_signals(fl: Flow) -> FlowSignals:
                                          _StatsRtt.calculer(rtt_client))
     if stats is not None:
         stats.publier(sig)
+
+    # Dernier envoi du client reste sans reponse : livraison prouvee par
+    # l'acquittement, attente bornee par la premiere fermeture ou, a defaut,
+    # par la fin de la capture.
+    if envoi_ouvert and t_envoi is not None and t_ack_envoi is not None:
+        if cloture_envoi is not None:
+            borne, par_le_client = cloture_envoi
+            sig.envoi_sans_reponse_fin = "client" if par_le_client else "server"
+        else:
+            borne = pkts[-1].pkt.ts if t_fin is None else t_fin
+            sig.envoi_sans_reponse_fin = "capture"
+        sig.envoi_sans_reponse_ms = max(0.0, borne - t_envoi) * 1000.0
+        sig.envoi_sans_reponse_octets = octets_envoi
+        sig.envoi_sans_reponse_ack_ms = max(0.0, t_ack_envoi - t_envoi) * 1000.0
 
     sig.exchanges = len(ttfb_samples)
     sig.ttfb_ms_p50 = _pctl(ttfb_samples, 0.50)
