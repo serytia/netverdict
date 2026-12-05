@@ -150,6 +150,9 @@ M2 = _tcp_dns(_dns(0x1002, _nom(30)))
 M3 = _tcp_dns(_dns(0x1003, _nom(30)))
 GROS = _tcp_dns(_dns(0x1004, _nom(30)) + b"\x00" * 9950)   # 10 000 octets
 MOYEN = _tcp_dns(_dns(0x1005, _nom(30)) + b"\x00" * 2858)   # 2 908 octets
+PETITS = b"".join(_tcp_dns(_dns(0x1100 + i, _nom(30))) for i in range(300))   # 15 000 octets
+BLOC = M1 * 29                                                 # 1 450 octets, 29 messages
+GRAND = _tcp_dns(_dns(0x1006, _nom(30)) + b"\x00" * 8950)   # 9 000 octets
 
 
 @pytest.mark.parametrize("nom, segments, attendu", [
@@ -223,6 +226,30 @@ MOYEN = _tcp_dns(_dns(0x1005, _nom(30)) + b"\x00" * 2858)   # 2 908 octets
     # s'arrete au trou qui le suit, comme la capture entiere.
     ("garde_apres_un_premier_segment", [(1000, 50, M1), (1050, len(GROS), GROS[:42]),
                                         (1050 + len(GROS), 50, M2[:42])], False),
+    # Longueur IP nulle sur un segment de plus de GARDE octets : la capture
+    # entiere n'en lit que GARDE, ici le seul en-tete du premier message, que
+    # la coupee lit aussi. Le trou qui suit est un trou de garde.
+    ("longueur_ip_nulle_au_dela_de_la_garde", [(1000, 42, GROS[:42]),
+                                               (1000 + len(GROS), 50, M2[:42])], False),
+    # La meme, faite de petits messages : la capture entiere en lit jusqu'a
+    # la garde, la coupee un seul.
+    ("longueur_ip_nulle_petits_messages", [(1000, 42, PETITS[:42]),
+                                           (1000 + len(PETITS), 50, M2[:42])], True),
+    # Un long flux sans coupe (plus de GARDE octets en tout), puis un trou
+    # etroit : la garde se mesure au dernier segment, pas au debut du flux.
+    ("long_flux_puis_trou_etroit", [(1000 + 1450 * i, 1450, BLOC) for i in range(7)]
+     + [(1000 + 1450 * 7 + 100, 50, M2[:42])], True),
+    # Un segment que la coupe montre coupe annonce sa vraie longueur (7 000
+    # octets, sous la garde) : la capture entiere le lit en entier. Le trou
+    # qui le suit (2 000 octets d'un paquet prive de son en-tete TCP) n'est
+    # pas un trou de garde, meme si les deux ensemble la depassent : franchi.
+    ("segment_coupe_puis_paquet_sans_en_tete", [(1000, 50, M1), (1050, 7000, GRAND[:42]),
+                                                (1050 + len(GRAND), 50, M2[:42])], True),
+    # Le meme segment vu deux fois au meme numero, coupe puis entier (deux
+    # interfaces) : la copie coupee dit la longueur de l'autre.
+    ("copie_coupee_puis_copie_entiere", [(1000, 50, M1), (1050, 7000, GRAND[:42]),
+                                         (1050, 7000, GRAND[:7000]),
+                                         (1050 + len(GRAND), 50, M2[:42])], True),
     # TCP Fast Open refuse : les donnees du SYN sont placees au numero
     # initial, la question renvoyee un octet plus loin. Rien d'autre a lire.
     ("fast_open_refuse", [(999, 50, M1[:42]), (1000, 50, M1[:42])], False),
@@ -336,6 +363,24 @@ def test_longueur_ip_nulle_puis_suite_est_comptee(tmp_path, capsys):
     entier, coupe = _lue(capsys, tmp_path, "longueur_ip_nulle", trames)
     assert entier == (1, ["dns-clean", "dns-clean", "dns-servfail"], 0)
     assert coupe == (1, ["dns-clean", "dns-no-answer", "dns-no-answer"], 1)
+
+
+def test_longueur_ip_nulle_au_dela_de_la_garde_n_accuse_pas_le_snaplen(tmp_path, capsys):
+    # La meme, mais la premiere reponse fait 20 000 octets : la capture
+    # entiere n'en garde que 8 192, et ne lit pas les reponses suivantes non
+    # plus. Coupee a 96, la lecture est la meme : pas d'avertissement.
+    n1, n2, n3 = _nom(20), _nom(21), _nom(22)
+    trames = _connexion4([
+        (_tcp_dns(_dns(0x7001, n1)),
+         [_tcp_dns(_dns(0x7001, n1, True, 0, "10.1.2.3") + b"\x00" * 19944)]),
+        (_tcp_dns(_dns(0x7002, n2)), [_tcp_dns(_dns(0x7002, n2, True, 0, "10.1.2.4"))]),
+        (_tcp_dns(_dns(0x7003, n3)), [_tcp_dns(_dns(0x7003, n3, True, 2))]),
+    ], fin_a=6.0)
+    ts, trame = trames[4]
+    assert len(trame) > 20000 and trame[12:14] == b"\x08\x00"
+    trames[4] = (ts, trame[:16] + b"\x00\x00" + trame[18:])
+    entier, coupe = _lue(capsys, tmp_path, "longueur_ip_nulle_garde", trames)
+    assert entier == coupe == (1, ["dns-clean", "dns-no-answer", "dns-no-answer"], 0)
 
 
 def test_seul_le_sens_serveur_est_coupe(tmp_path, capsys):

@@ -335,46 +335,64 @@ def messages_tcp_non_lus(segments: Iterable[tuple[int, int, bytes]],
     La reference est ce que lirait la capture ENTIERE, rebatie depuis la
     coupee : la charge annoncee de chaque segment, bornee par la garde, en
     numeros de sequence ; un message n'y est lu que si ses 14 premiers octets
-    (longueur et en-tete) y tiennent. Deux trous de la coupee sont aussi des
-    trous de l'entiere, et l'etendue s'y arrete : apres un segment de plus de
-    `garde` octets (le lecteur n'en garde que `garde`), et un saut de 2**31
-    ou plus (retour a zero des numeros, que `reassemble_stream` ne traite
-    pas). Les autres trous sont franchis (relecture 9) : la coupee ne
-    distingue pas un paquet perdu par la capture, que l'entiere n'a pas non
-    plus, d'un paquet que la coupe a prive de son en-tete TCP ou de la suite
-    d'un segment dont l'en-tete IP annonce une longueur nulle (sa charge
-    annoncee devient les octets gardes), que l'entiere lit. S'y arreter
-    taisait ces derniers ; la suite d'un sens apres une perte de la capture
-    est donc comptee, bien que l'entiere ne la lise pas non plus. Ne
-    comptent pas : une coupe qui ne tombe que dans le dernier message, son
-    en-tete lu (ce message est deja marque `capture_truncated`, et rien ne
-    vient apres) ; ce qui suit un segment de plus de `garde` octets ou un
-    retour a zero des numeros ; un message qui annonce moins de 12 octets
-    (la lecture s'y arrete aussi sur une capture entiere). La lecture rejouee
-    ici est celle de `reassemble_stream` puis `parse_dns_over_tcp`, sur les
-    memes octets."""
-    lisibles = []         # (debut, fin, garde atteinte) que lirait l'entiere, par segment
+    (longueur et en-tete) y tiennent. Un trou de la coupee n'arrete
+    l'etendue que dans deux cas : un saut de 2**31 ou plus (retour a zero
+    des numeros, que `reassemble_stream` ne traite pas : l'entiere s'y
+    arrete aussi), et la garde d'un segment qui peut etre plus long que
+    `garde`, quand ce segment, prolonge jusqu'au segment suivant, le serait.
+    Peut l'etre un segment qui l'annonce, ou qui ne parait pas coupe : un
+    en-tete IP de longueur nulle (capture prise avant la segmentation TSO ou
+    LSO) cache sa longueur, et sa charge annoncee devient les octets gardes.
+    S'il l'est, l'entiere n'en lit que `garde` octets et s'arrete ;
+    l'etendue va jusque-la. Un segment que la coupe montre coupe annonce sa
+    vraie longueur, et le trou qui le suit est franchi, comme les autres
+    (relecture 9) : la coupee ne distingue pas un paquet perdu par la
+    capture, que l'entiere n'a pas non plus, d'un paquet que la coupe a
+    prive de son en-tete TCP ou de la suite d'un segment a longueur IP
+    nulle, que l'entiere lit. S'y arreter taisait ces derniers ; la suite
+    d'un sens apres une perte de la capture est donc comptee, bien que
+    l'entiere ne la lise pas non plus. Ne comptent pas : une coupe qui ne
+    tombe que dans le dernier message, son en-tete lu (ce message est deja
+    marque `capture_truncated`, et rien ne vient apres) ; ce qui suit un
+    retour a zero des numeros ou la garde d'un segment, celle-ci supposee
+    aussi pour un segment qui ne parait pas coupe et dont la longueur est
+    vraie, quand des octets caches par la coupe le suivent et que les deux
+    depassent `garde` octets (l'entiere lit alors ce qui suit, et ce n'est
+    pas compte) ; un message qui annonce moins de 12 octets (la lecture s'y
+    arrete aussi sur une capture entiere). La lecture rejouee ici est celle
+    de `reassemble_stream` puis `parse_dns_over_tcp`, sur les memes octets."""
+    lisibles = []         # (debut, fin, garde possible) lus par l'entiere, par segment
     coupe = False
     captures = []
     for seq, annonce, octets in segments:
         if annonce <= 0:
             continue
         lisible = min(annonce, garde)
-        lisibles.append((seq, seq + lisible, annonce > garde))
+        # La garde peut arreter l'entiere dans ce segment s'il annonce plus
+        # que `garde`, ou s'il ne parait pas coupe (longueur IP nulle possible).
+        lisibles.append((seq, seq + lisible, annonce > garde or len(octets) >= annonce))
         if len(octets) < lisible:
             coupe = True
         if octets:
             captures.append((seq, octets))
     if not coupe:
         return False
-    # Etendue que la capture entiere lirait depuis le debut du flux.
+    # Etendue que la capture entiere lirait depuis le debut du flux. A debut
+    # et fin egaux, une copie montree coupee passe d'abord : sa longueur vaut
+    # pour l'autre.
     lisibles.sort()
-    debut, fin, gardee = lisibles[0]
+    debut, fin, garde_possible = lisibles[0]
+    depart = debut        # debut du segment qui finit a `fin`
     for d, f, g in lisibles[1:]:
-        if d > fin and (gardee or d - fin >= 2 ** 31):
-            break         # trou de l'entiere aussi : garde du lecteur, ou retour a zero
+        if d > fin:       # trou dans la coupee
+            if d - fin >= 2 ** 31:
+                break     # retour a zero des numeros : l'entiere s'arrete la aussi
+            if garde_possible and d - depart > garde:
+                # Trou de garde : l'entiere ne lit que `garde` octets du segment.
+                fin = max(fin, depart + garde)
+                break
         if f > fin:
-            fin, gardee = f, g
+            fin, depart, garde_possible = f, d, g
     entete = 2 + _HDR_LEN
     if not captures or min(seq for seq, _ in captures) != debut:
         # Le debut du flux n'a laisse aucun octet : perdu si la capture

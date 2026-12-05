@@ -228,7 +228,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 867 automated tests, green on Linux, Windows and macOS
+- **Validated**: 873 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
   Linux kernel (netem, iptables, real sockets — `lab/`), plus the auditd join
@@ -367,10 +367,10 @@ the tool you imagine; real execution describes the one that exists.
     the first 8,192 bytes of a segment, and the full capture reads no
     further; a query whose answer comes after it can then come out "no
     answer", NETWORK, exit code 1, even with full frames. The same goes
-    after a packet the capture lost, but there the warning does count the
-    connection if a segment of that direction is cut: the cut capture
-    cannot tell that loss from a hole only the cut made (a packet stripped
-    of its TCP header, a segment whose IP header announces a zero length).
+    after a packet the capture lost, but there the warning may count the
+    connection: the cut capture cannot tell that loss from a hole only the
+    cut made (a packet stripped of its TCP header, a segment whose IP
+    header announces a zero length).
 
   When the capture does not even keep the first 12 bytes (IPv6 at
   `-s 68`), DNS is not read at all: no DNS rule applies (SERVFAIL,

@@ -296,7 +296,7 @@ un avec les extras installes, un sur le paquet construit.
 
 ## Statut de validation
 
-- **Valide** : 867 tests automatises, verts sur Linux, Windows et macOS
+- **Valide** : 873 tests automatises, verts sur Linux, Windows et macOS
   (Python 3.11 a 3.13) et sous fuseau decale.
 - **Valide au kernel** : 8 scenarios de panne reproduits par un vrai noyau
   Linux (netem, iptables, vraies sockets — `lab/`), plus la jointure auditd
@@ -434,10 +434,10 @@ imagine ; l'execution reelle decrit celui qui existe.
     lit pas davantage ; une question dont la reponse vient apres peut alors
     sortir « pas de reponse », RESEAU, code de retour 1, meme en trames
     entieres. Il en va de meme apres un paquet que la capture a perdu, mais
-    l'avertissement compte alors la connexion si un segment de ce sens est
-    coupe : la capture coupee ne distingue pas cette perte d'un trou que
-    seule la coupe a creuse (paquet prive de son en-tete TCP, segment dont
-    l'en-tete IP annonce une longueur nulle).
+    l'avertissement peut alors compter la connexion : la capture coupee ne
+    distingue pas cette perte d'un trou que seule la coupe a creuse (paquet
+    prive de son en-tete TCP, segment dont l'en-tete IP annonce une longueur
+    nulle).
 
   Quand la capture ne garde meme pas les 12 premiers octets (IPv6 a
   `-s 68`), le DNS n'est pas lu du tout : aucune regle DNS ne s'applique
