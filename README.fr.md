@@ -186,7 +186,8 @@ Autrement dit : la troncature elimine les gros transferts, pas les secrets
 courts — et les protocoles d'authentification en clair sont precisement courts.
 Traiter un bundle comme une donnee sensible : le relire avant de le transmettre,
 et ne recourir aux options « paquets entiers » des scripts de capture
-(`capture.ps1 -FullPackets` sous Windows, `capture.sh -s 262144` sous Linux)
+(`capture.ps1 -FullPackets` sous Windows, `capture.sh -s 262144` sous Linux,
+jusqu'a 262 144 octets par trame)
 que lorsque c'est necessaire et assume.
 
 L'option `--explain` n'envoie jamais le pcap. Elle envoie en revanche le
@@ -297,7 +298,8 @@ un avec les extras installes, un sur le paquet construit.
 ## Statut de validation
 
 - **Valide** : 932 tests automatises, verts sur Linux, Windows et macOS
-  (Python 3.11 a 3.13) et sous fuseau decale.
+  (Python 3.11 a 3.13) et sous fuseau decale ; selon la plateforme et les
+  extras installes, quelques-uns sont ignores.
 - **Valide au kernel** : 8 scenarios de panne reproduits par un vrai noyau
   Linux (netem, iptables, vraies sockets — `lab/`), plus la jointure auditd
   sur un journal auditd reel. Les pcaps produits servent de fixtures.
@@ -407,62 +409,63 @@ imagine ; l'execution reelle decrit celui qui existe.
     saine : code de retour 1 la ou la capture entiere rend 0 ;
   - un repli TCP apres une reponse tronquee (TC) qui passe par une
     connexion TCP/53 ouverte plus d'une seconde avant, quand la capture
-    garde moins de 12 octets du message DNS porte par TCP : le repli n'est
-    pas vu, et le verdict accuse « pas de repli TCP », RESEAU, code de
-    retour 1, en general avec l'avertissement des connexions TCP/53
-    coupees (voir la forme suivante) ; un paquet du repli dont la coupe
-    emporte l'en-tete TCP (en IPv6 avec un en-tete d'extension par
-    exemple) ne le declenche pas a lui seul ;
+    garde moins de 12 octets du message DNS porte par TCP : le repli peut
+    passer inapercu et le verdict peut accuser « pas de repli TCP »,
+    RESEAU, code de retour 1, en general avec l'avertissement des
+    connexions TCP/53 coupees (voir la forme suivante) ; un paquet du repli
+    dont la coupe emporte l'en-tete TCP (en IPv6 avec un en-tete
+    d'extension par exemple) ne le declenche pas a lui seul ;
   - une connexion TCP/53 qui porte plusieurs echanges a la suite, dont un
-    segment est coupe : la lecture de ce sens du flux s'arrete a la coupe.
-    Si c'est une reponse, les questions dont la reponse vient apres sortent
-    « pas de reponse », RESEAU, code de retour 1, ou « la capture s'arrete
-    trop tot », AMBIGU : tous les messages TCP d'un sens portent l'heure du
-    premier paquet de ce sens qui garde des donnees, et c'est depuis cette
-    heure que la regle mesure l'attente. Si c'est une question,
-    les questions qui viennent apres ne sont pas lues, leurs reponses ne
-    sont rattachees a rien, et leurs pannes (SERVFAIL, NXDOMAIN) sont
-    perdues : code de retour 0 la ou la capture entiere rend 1. Au snaplen
-    par defaut de `capture.sh` (`-s 96`, sous `-i any`), une question
-    portee par TCP, seule dans son segment, est coupee des que son nom
-    depasse 4 caracteres en IPv4 (16 sans horodatages TCP ; 4 de plus en
-    SLL, l'en-tete de lien des anciens tcpdump, au lieu de SLL2), et quel
-    que soit le nom en IPv6 sans horodatages sous SLL2 ; deux questions
-    qui partagent un segment le sont souvent aussi. La lecture du sens
-    s'arrete a la premiere coupe : quand elle tombe dans la premiere
-    question, seul le premier echange de la connexion est lu ; en IPv6
-    avec horodatages, le DNS porte par TCP n'est en general pas lu du tout.
-    Un avertissement compte alors, en general, les connexions TCP/53 dont
-    la coupe cache au moins un message DNS que la capture entiere lirait
-    (au moins son en-tete) ; il ne change pas le code de retour. Un paquet
-    mal forme ou un fichier tronque peuvent aussi le declencher. Une coupe qui ne tombe que dans le dernier
-    message d'un sens, son en-tete lu, n'est pas comptee : ce message est
-    lu, et rien ne vient apres. La suite d'un sens apres un segment de plus
-    de 8 192 octets (gros transfert de zone, segments regroupes par GRO ou
-    TSO) ne l'est en general pas non plus : le lecteur ne garde que les
-    8 192 premiers octets d'un segment, et la capture entiere ne lit pas
-    davantage, sauf si une reemission couvre la suite ; une question dont la
-    reponse vient apres peut alors sortir « pas de reponse », RESEAU,
-    code de retour 1, meme en trames entieres. Il en va de meme apres un
-    paquet que la capture a perdu. L'avertissement rebatit depuis la capture
-    coupee ce que lirait la capture entiere, et ne le peut pas toujours :
-    apres une telle perte, il peut compter la connexion, la coupee ne
-    distinguant pas cette perte d'un trou que seule la coupe a creuse
-    (paquet prive de son en-tete TCP, segment dont l'en-tete IP annonce une
+    segment est coupe : un trou non comble arrete la lecture de ce sens.
+    Si une reponse manque, sa question peut sortir « pas de reponse »,
+    RESEAU, code de retour 1, ou « la capture s'arrete trop tot », AMBIGU.
+    Tous les messages TCP d'un sens portent l'heure de son premier paquet
+    qui garde des donnees, et l'attente part de la premiere tentative de
+    la resolution, qui peut etre bien anterieure a la question concernee.
+    Si le trou cache une question, sa reponse peut rester orpheline et une
+    panne (SERVFAIL, NXDOMAIN) disparaitre du rapport : le code de retour
+    peut alors passer de 1 a 0. Au snaplen par defaut de `capture.sh`
+    (`-s 96`, sous `-i any`), une question portee par TCP, seule dans son
+    segment, est coupee des que son nom depasse 4 caracteres en IPv4 (16
+    sans horodatages TCP ; 4 de plus en SLL, l'en-tete de lien des anciens
+    tcpdump, au lieu de SLL2), et quel que soit le nom en IPv6 sans
+    horodatages sous SLL2 ; deux questions qui partagent un segment le
+    sont souvent aussi. Si un trou interrompt la lecture dans la premiere
+    question, celle-ci reste lisible si son prefixe et ses douze octets
+    d'en-tete ont ete gardes, et les suivantes manquent ; en IPv6 avec
+    horodatages, le DNS porte par TCP n'est en general pas lu du tout. Un
+    avertissement compte alors, en general, les connexions TCP/53 dont la
+    coupe cache au moins un message DNS que la capture entiere lirait (au
+    moins son en-tete) ; il ne change pas le code de retour. Un paquet mal
+    forme ou un fichier tronque peuvent aussi le declencher. Une coupe qui
+    ne tombe que dans le dernier message d'un sens, son en-tete lu, n'est
+    en general pas comptee : ce message est lu, et rien ne vient apres. La
+    suite d'un sens apres un segment de plus de 8 192 octets (gros
+    transfert de zone, segments regroupes par GRO ou TSO) ne l'est en
+    general pas non plus : le lecteur ne garde que les 8 192 premiers
+    octets d'un segment, et la capture entiere ne lit pas davantage, sauf
+    si une reemission couvre la suite ; une question dont la reponse vient
+    apres peut alors sortir « pas de reponse », RESEAU, code de retour 1,
+    meme en trames entieres. Il en va de meme apres un paquet que la
+    capture a perdu. L'avertissement rebatit depuis la capture coupee ce
+    que lirait la capture entiere, et ne le peut pas toujours : apres une
+    telle perte, il peut compter la connexion, le compteur pouvant
+    confondre cette perte avec un trou que seule la coupe a creuse (paquet
+    prive de son en-tete TCP, segment dont l'en-tete IP annonce une
     longueur nulle quand la capture n'en garde pas la longueur d'origine) ;
-    et quand la coupe cache un paquet que la capture entiere lit, il peut se
-    taire. Un segment dont l'en-tete IP annonce une longueur nulle (envoi
-    LSO ou TSO capture avant sa segmentation : pktmon, donc `capture.ps1`,
-    garde ainsi les envois d'un serveur Windows, verifie sur
-    Windows Server 2025) prend sa longueur, pour cet avertissement, dans la
-    longueur d'origine que la capture garde de chaque trame (pktmon et
-    tcpdump l'ecrivent ; des octets que la trame porte apres TCP, un FCS
-    par exemple, l'allongent). Une capture qui ne la garde pas laisse ce segment
-    sans coupe visible, et un sens dont aucun autre segment n'est coupe
-    n'est alors pas compte : des reponses A et AAAA d'un nom, chacune de
-    plus d'un MSS, ainsi capturees a 128 octets, laissent la seconde non lue
-    et sa question « pas de reponse », RESEAU, code de retour 1, sans cet
-    avertissement.
+    et quand la coupe cache un paquet que la capture entiere lit, il peut
+    se taire. Un segment peut porter une longueur IP nulle, par exemple un
+    envoi LSO ou TSO capture avant sa segmentation : sur Windows Server
+    2025, pktmon, qu'utilise `capture.ps1`, a garde cette longueur nulle
+    pour les 19 envois du corps HTTP mesure. Pour cet avertissement, la
+    charge TCP peut etre estimee a partir de la longueur d'origine que
+    pktmon ou tcpdump enregistre pour la trame ; des octets apres TCP, un
+    FCS par exemple, peuvent gonfler l'estimation. Sans origine
+    exploitable, cette coupe peut passer inapercue dans ce sens : dans
+    l'essai a 128 octets sans origine exploitable, avec une reponse A et
+    une reponse AAAA de plus d'un MSS chacune pour le meme nom, la seconde
+    n'est pas lue, sa question sort « pas de reponse », RESEAU, code de
+    retour 1, et aucun des deux sens ne declenche l'avertissement.
 
   Quand la capture ne garde meme pas les 12 premiers octets (IPv6 a
   `-s 68`), le DNS n'est pas lu du tout : aucune regle DNS ne s'applique
@@ -473,12 +476,13 @@ imagine ; l'execution reelle decrit celui qui existe.
   (coupe asymetrique), les questions peuvent sortir « pas de reponse »,
   code de retour 1, sur du trafic sain.
 
-  `capture.sh` capture sous `-i any`. A `-s 256`, il evite ces formes tant
-  que les noms font moins de 170 caracteres environ et que chaque segment
-  TCP/53 porte moins de 160 octets environ en IPv6, 180 en IPv4 (256 moins
-  les en-tetes, horodatages TCP compris, sans autre option TCP ; deux
-  messages DNS envoyes dans le meme segment comptent ensemble). Au-dela,
-  capturer les trames entieres (`capture.sh -s 262144`).
+  `capture.sh` capture sous `-i any`. A `-s 256`, sous SLL2 sans options
+  IPv4 ni extension IPv6, une question UDP simple tient encore avec un
+  nom de 170 caracteres. Avec 12 octets d'options TCP, il reste 164 octets
+  de donnees par segment en IPv6, 184 en IPv4. Deux messages DNS dans le
+  meme segment comptent ensemble. Des en-tetes plus longs reduisent ces
+  budgets. Pour garder jusqu'a 262 144 octets par trame, utiliser
+  `capture.sh -s 262144`.
 - `compare` est experimental : il apparie les segments par numero de
   sequence et longueur exacts. Entre deux machines reelles, le decoupage
   materiel (TSO, GSO, GRO) peut couper les memes octets differemment a

@@ -3,7 +3,7 @@
 Une sonde pktmon sur Windows Server 2025 a limite les trames a 128 octets
 pendant un transfert sur le port 80. Les 19 grands envois observes avaient
 une longueur IPv4 nulle. Les captures TCP/53 de ces tests sont synthetiques.
-Les deux grandes reponses IPv4 de la scene A/AAAA n'ont aucun suffixe apres
+Les deux grandes reponses IPv4 de type A n'ont aucun suffixe apres
 TCP. Leur longueur d'origine permet de retrouver la charge lorsqu'elle
 depasse la longueur gardee. Le compteur peut utiliser cette estimation.
 Le champ payload_len conserve sa valeur historique.
@@ -310,7 +310,7 @@ def test_ipv4_non_nulle_plus_courte_que_ses_en_tetes(tmp_path, capsys):
         assert _json(capsys, chemin)[2] == 0
 
 
-def test_trame_plus_courte_que_ses_en_tetes_tcp_ne_donne_rien(tmp_path):
+def test_aucune_longueur_deduite_si_le_segment_tcp_est_plus_court_que_son_en_tete_declare(tmp_path):
     # La longueur IPv4 est nulle. TCP annonce 60 octets d'en-tete, mais seuls 30 octets
     # suivent IPv4 avant la fin de la trame de 64 octets. A 60, l'estimation serait negative.
     ip = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 0, 1, 0, 64, 6, 0, socket.inet_aton("10.1.2.53"),

@@ -186,7 +186,8 @@ In other words: truncation removes large transfers, not short secrets — and
 cleartext authentication protocols are precisely short. Treat a bundle as
 sensitive data: review it before sharing it, and reserve the full-packet
 options of the capture scripts (`capture.ps1 -FullPackets` on Windows,
-`capture.sh -s 262144` on Linux) for when they are necessary and deliberate.
+`capture.sh -s 262144` on Linux, up to 262,144 bytes per frame) for when
+they are necessary and deliberate.
 
 `--explain` never sends the pcap. It does send the JSON report, and that
 report contains more than verdicts: IP addresses, ports, resolved DNS names,
@@ -229,7 +230,8 @@ timezone, one with the extras installed, one against the built package.
 ## Validation status
 
 - **Validated**: 932 automated tests, green on Linux, Windows and macOS
-  (Python 3.11 to 3.13) and under a shifted timezone.
+  (Python 3.11 to 3.13) and under a shifted timezone; depending on the
+  platform and the installed extras, a few are skipped.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
   Linux kernel (netem, iptables, real sockets — `lab/`), plus the auditd join
   against a real auditd journal. The resulting pcaps serve as fixtures.
@@ -343,59 +345,59 @@ the tool you imagine; real execution describes the one that exists.
     code 1 where the full capture gives 0;
   - a TCP retry after a truncated answer (TC) that goes over a TCP/53
     connection opened more than one second earlier, when the capture keeps
-    less than 12 bytes of the DNS message carried by TCP: the retry is not
-    seen, and the verdict blames "no TCP retry", NETWORK, exit code 1,
-    usually with the warning about cut TCP/53 connections (see the next
-    shape); a packet of the retry whose TCP header the cut takes (over
-    IPv6 with an extension header for instance) does not trigger it on its
-    own;
-  - a TCP/53 connection carrying several exchanges in a row, one segment of
-    which is cut: reading that direction of the stream stops at the cut.
-    If it is an answer, the queries whose answer comes after it come out
-    "no answer", NETWORK, exit code 1, or "the capture ends too early",
-    AMBIGUOUS: all the TCP messages of a direction carry the time of the
-    first packet of that direction that keeps data, and the rule measures
-    the wait from that time. If it is a query, the queries that
-    come after it are not read, their answers are matched to nothing, and
-    their failures (SERVFAIL, NXDOMAIN) are lost: exit code 0 where the
-    full capture gives 1. At the default snaplen of `capture.sh`
-    (`-s 96`, on `-i any`), a query carried by TCP, alone in its segment,
-    is cut as soon as its name is longer than 4 characters over IPv4 (16
-    without TCP timestamps; 4 more with SLL, the link header of older
-    tcpdump, instead of SLL2), and whatever the name over IPv6 without
-    timestamps on SLL2; two queries sharing a segment often are too.
-    Reading the direction stops at the first cut: when it falls in the
-    first query, only the first exchange of the connection is read; over
-    IPv6 with timestamps, DNS carried by TCP is as a rule not read at all.
-    A warning then counts, as a rule, the TCP/53 connections where the
+    less than 12 bytes of the DNS message carried by TCP: the retry can go
+    unseen, and the verdict can report "no TCP retry", NETWORK, exit code
+    1, usually with the warning about cut TCP/53 connections (see the next
+    shape); a packet of the retry whose TCP header the cut takes (over IPv6
+    with an extension header for instance) does not trigger it on its own;
+  - a TCP/53 connection carrying several exchanges in a row, with a cut
+    segment: an unfilled gap stops the reader in that direction. If an
+    answer is missed, its query can come out as "no answer", NETWORK, exit
+    code 1, or "the capture ends too early", AMBIGUOUS. All TCP messages in
+    one direction carry the time of its first packet with retained data,
+    and the wait starts at the first attempt of the resolution, which can
+    be much earlier than the query in question. If the gap hides a query,
+    its answer can become an orphan and a failure (SERVFAIL, NXDOMAIN) can
+    disappear from the report: the exit code can then change from 1 to 0.
+    At the default snaplen of `capture.sh` (`-s 96`, on `-i any`), a query
+    carried by TCP, alone in its segment, is cut as soon as its name is
+    longer than 4 characters over IPv4 (16 without TCP timestamps; 4 more
+    with SLL, the link header of older tcpdump, instead of SLL2), and
+    whatever the name over IPv6 without timestamps on SLL2; two queries
+    sharing a segment often are too. If a gap stops the reader within the
+    first query, that query can still be read if its length prefix and
+    twelve header bytes were kept, and the following queries are missed;
+    over IPv6 with timestamps, DNS carried by TCP is as a rule not read at
+    all. A warning then counts, as a rule, the TCP/53 connections where the
     cut hides at least one DNS message the full capture would read (at
-    least its header); it does not change the exit code. A malformed
-    packet or a truncated file can trigger it too. A cut that only
-    falls in the last message of a direction, its header read, is not
-    counted: that message is read, and nothing comes after it. Nor, as a
-    rule, is the rest of a direction after a segment longer than 8,192 bytes
-    (large zone transfer, segments merged by GRO or TSO): the reader keeps
-    only the first 8,192 bytes of a segment, and the full capture reads no
+    least its header); it does not change the exit code. A malformed packet
+    or a truncated file can trigger it too. A cut that only falls in the
+    last message of a direction, its header read, is usually not counted:
+    that message is read, and nothing comes after it. Nor, as a rule, is
+    the rest of a direction after a segment longer than 8,192 bytes (large
+    zone transfer, segments merged by GRO or TSO): the reader keeps only
+    the first 8,192 bytes of a segment, and the full capture reads no
     further unless a retransmission covers the rest; a query whose answer
-    comes after it can then come out "no answer", NETWORK, exit code 1, even
-    with full frames. The same goes after a packet the capture lost. The
-    warning rebuilds from the cut capture what the full capture would read,
-    and cannot always: after such a loss, it may count the connection, since
-    the cut capture cannot tell that loss from a hole only the cut made (a
-    packet stripped of its TCP header, a segment whose IP header announces a
-    zero length when the capture does not keep its original length); and
-    when the cut hides a packet the full capture reads, it may stay silent.
-    A segment whose IP header announces a zero length (an LSO or TSO send
-    captured before segmentation: pktmon, and so `capture.ps1`, keeps a
-    Windows server's sends that way, verified on Windows Server 2025) takes
-    its length, for this warning, from the original length the capture keeps
-    for each frame (pktmon and tcpdump write it; bytes the frame carries
-    after TCP, an FCS for instance, lengthen it). A capture that does not
-    keep it leaves that segment with no visible cut, and a direction with no
-    other cut segment is then not counted: the A and AAAA answers of a name,
-    each longer than one MSS, captured that way at 128 bytes, leave the
-    second unread and its query "no answer", NETWORK, exit code 1, without
-    this warning.
+    comes after it can then come out "no answer", NETWORK, exit code 1,
+    even with full frames. The same goes after a packet the capture lost.
+    The warning rebuilds from the cut capture what the full capture would
+    read, and cannot always: after such a loss, it may count the
+    connection, because the warning can mistake that loss for a hole only
+    the cut made (a packet stripped of its TCP header, a segment whose IP
+    header announces a zero length when the capture does not keep its
+    original length); and when the cut hides a packet the full capture
+    reads, it may stay silent. A segment can carry a zero IP length, for
+    example on an LSO or TSO send captured before segmentation: on Windows
+    Server 2025, pktmon, used by `capture.ps1`, recorded a zero IP length
+    for all 19 sends of the HTTP body in the test. For this warning, the
+    TCP payload can be estimated from the original frame length recorded
+    by pktmon or tcpdump; bytes after TCP, such as an FCS, can inflate the
+    estimate. Without a usable original length, the cut can go unnoticed
+    in that direction: in the 128-byte test without a usable original
+    length, with an A answer and an AAAA answer for the same name, each
+    longer than one MSS, the second is not read, its query comes out "no
+    answer", NETWORK, exit code 1, and neither direction triggers the
+    warning.
 
   When the capture does not even keep the first 12 bytes (IPv6 at
   `-s 68`), DNS is not read at all: no DNS rule applies (SERVFAIL,
@@ -405,12 +407,12 @@ the tool you imagine; real execution describes the one that exists.
   the answers lose them (uneven cut), the queries can come out "no
   answer", exit code 1, on healthy traffic.
 
-  `capture.sh` captures on `-i any`. At `-s 256`, it avoids these shapes as
-  long as names stay under about 170 characters and each TCP/53 segment
-  carries less than about 160 bytes over IPv6, 180 over IPv4 (256 minus the
-  headers, TCP timestamps included, no other TCP option; two DNS messages
-  sent in the same segment count together). Beyond that, capture whole
-  frames (`capture.sh -s 262144`).
+  `capture.sh` captures on `-i any`. At `-s 256`, on SLL2 with no IPv4
+  options or IPv6 extensions, a simple UDP query with a 170-character
+  name still fits. With 12 bytes of TCP options, the data budget per
+  segment is 164 bytes over IPv6 and 184 over IPv4. Two DNS messages in
+  the same segment count together. Longer headers reduce these budgets.
+  Use `capture.sh -s 262144` to keep up to 262,144 bytes per frame.
 - `compare` is experimental: it matches segments by exact sequence number
   and length. Between two real hosts, segmentation offload (TSO, GSO, GRO)
   can cut the same bytes differently at each capture point, and `compare`
