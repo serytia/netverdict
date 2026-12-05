@@ -228,7 +228,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 889 automated tests, green on Linux, Windows and macOS
+- **Validated**: 906 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
   Linux kernel (netem, iptables, real sockets — `lab/`), plus the auditd join
@@ -344,22 +344,28 @@ the tool you imagine; real execution describes the one that exists.
   - a TCP retry after a truncated answer (TC) that goes over a TCP/53
     connection opened more than one second earlier, when the capture keeps
     less than 12 bytes of the DNS message carried by TCP: the retry is not
-    seen, and the verdict blames "no TCP retry", NETWORK, exit code 1, with
-    the warning about cut TCP/53 connections (see the next shape);
+    seen, and the verdict blames "no TCP retry", NETWORK, exit code 1,
+    usually with the warning about cut TCP/53 connections (see the next
+    shape; it is missing when the cut takes the TCP header, over IPv6 with
+    an extension header for instance);
   - a TCP/53 connection carrying several exchanges in a row, one segment of
     which is cut: reading that direction of the stream stops at the cut.
     If it is an answer, the queries whose answer comes after it come out
-    "no answer", NETWORK, exit code 1. If it is a query, the queries that
+    "no answer", NETWORK, exit code 1 ("the capture ends too early",
+    AMBIGUOUS, when it ends just after). If it is a query, the queries that
     come after it are not read, their answers are matched to nothing, and
     their failures (SERVFAIL, NXDOMAIN) are lost: exit code 0 where the
     full capture gives 1. At the default snaplen of `capture.sh`
-    (`-s 96`), this is the case of any query carried by TCP whose name is
-    longer than 4 characters over IPv4 (16 without TCP timestamps), and
-    whatever the name over IPv6 without timestamps or when two queries
-    share a segment: only the first exchange of a connection is read; over
-    IPv6 with timestamps, DNS carried by TCP is not read at all. A warning
-    then counts the TCP/53 connections where the cut hides at least one
-    whole DNS message; it does not change the exit code. A cut that only
+    (`-s 96`, on `-i any`), this is the case, for one query per segment,
+    of any query carried by TCP whose name is longer than 4 characters
+    over IPv4 (16 without TCP timestamps; 4 more with SLL, the link header
+    of older tcpdump, instead of SLL2), whatever the name over IPv6
+    without timestamps, and often when two queries share a segment: only
+    the first exchange of a connection is read; over IPv6 with timestamps,
+    DNS carried by TCP is as a rule not read at all. A warning then
+    counts, as a rule, the TCP/53 connections where the cut hides at
+    least one DNS message the full capture would read (at least its
+    header); it does not change the exit code. A cut that only
     falls in the last message of a direction, its header read, is not
     counted: that message is read, and nothing comes after it. Nor, as a
     rule, is the rest of a direction after a segment longer than 8,192 bytes

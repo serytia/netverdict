@@ -107,9 +107,11 @@ class TcpPkt:
     # Charge d'un segment du port 53 dont l'en-tete IP annonce une longueur
     # nulle (envoi LSO ou TSO capture avant sa segmentation : c'est ce que
     # pktmon garde sur un serveur Windows) et que la capture a coupe :
-    # `payload_len` ne vaut alors que les octets gardes, et la vraie charge se
-    # deduit de la longueur d'origine de la trame, que l'enregistrement garde.
-    # Seul l'avertissement du DNS porte par TCP la lit ; None sinon.
+    # `payload_len` ne vaut alors que les octets gardes, et la charge se
+    # deduit de la longueur d'origine de la trame, que l'enregistrement garde
+    # (trame sans octets de lien apres la charge TCP : une telle trame est
+    # prise sur l'emetteur, avant la carte, donc sans FCS). Seul
+    # l'avertissement du DNS porte par TCP la lit ; None sinon.
     payload_len_trame: Optional[int] = None
 
     @property
@@ -703,7 +705,12 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                 except Exception:
                     payload_len = len(tcp.data) if isinstance(tcp.data, bytes) \
                         else len(bytes(tcp.data))
-                    longueur_ip_nulle = True
+                    # Seul un champ de longueur NUL cache la charge (LSO, TSO).
+                    # Une longueur non nulle mais plus courte que les en-tetes
+                    # est un paquet mal forme : dpkt a deja coupe ses octets a
+                    # cette longueur, et rien ne s'en deduit (relecture 12).
+                    longueur_ip_nulle = getattr(
+                        ip, "len" if isinstance(ip, dpkt.ip.IP) else "plen", None) == 0
                 opts = bytes(tcp.opts)
                 pkt = TcpPkt(
                     ts=float(ts),
@@ -729,14 +736,17 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                 # En-tete IP de longueur nulle sur le port 53 : la longueur
                 # d'origine de la trame dit ce que la coupe a retire. La charge
                 # gardee plus ces octets, moins ceux des options TCP coupees,
-                # est la vraie charge, quel que soit l'en-tete de lien.
+                # est la charge, quel que soit l'en-tete de lien, quand rien ne
+                # suit la charge TCP dans la trame (pas de FCS). Une trame plus
+                # courte que ses en-tetes TCP ne donne rien.
                 if longueur_ip_nulle and longueur_d_origine is not None \
                         and (tcp.sport == 53 or tcp.dport == 53):
                     origine = longueur_d_origine(len(buf))
                     if origine is not None and origine > len(buf):
                         options_coupees = max(0, tcp.off * 4 - 20 - len(opts))
-                        pkt.payload_len_trame = (payload_len + origine - len(buf)
-                                                 - options_coupees)
+                        charge = payload_len + origine - len(buf) - options_coupees
+                        if charge >= payload_len:
+                            pkt.payload_len_trame = charge
                 cap.tcp_packets.append(pkt)
             elif isinstance(data, dpkt.icmp.ICMP):
                 st.icmp += 1

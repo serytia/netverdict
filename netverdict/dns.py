@@ -319,9 +319,9 @@ def parse_dns_over_tcp(ts: float, src: str, dst: str, sport: int, dport: int,
 
 def messages_tcp_non_lus(segments: Iterable[tuple[int, int, bytes]],
                          garde: int) -> bool:
-    """Vrai quand la capture a coupe un segment d'un sens d'un flux TCP/53 et
-    qu'au moins un message DNS de ce sens que lirait la capture entiere n'a
-    meme pas son en-tete lu : sa question, sa reponse ou sa panne n'entrent pas
+    """Estime, depuis la capture coupee, si elle a coupe un segment d'un sens
+    d'un flux TCP/53 et qu'au moins un message DNS de ce sens que lirait la
+    capture entiere n'a meme pas son en-tete lu : sa question, sa reponse ou sa panne n'entrent pas
     dans le rapport, et rien ne le disait (revue du 04/12/2026 : au snaplen
     par defaut de capture.sh, seul le premier echange d'une connexion etait
     lu, et rien du tout en IPv6 avec horodatages TCP).
@@ -347,15 +347,16 @@ def messages_tcp_non_lus(segments: Iterable[tuple[int, int, bytes]],
     en-tete IP de longueur nulle (capture prise avant la segmentation TSO ou
     LSO, comme pktmon sur un serveur Windows) cache sa longueur ; quand
     l'enregistrement garde une longueur d'origine plus grande que ses
-    octets, l'appelant en deduit la vraie charge, et le segment se montre
-    coupe ; sinon, sa charge annoncee devient les octets gardes. L'etendue
+    octets, l'appelant en deduit la charge (rien ne suit la charge TCP dans
+    une telle trame, prise avant la carte), et le segment se montre coupe ;
+    sinon, sa charge annoncee devient les octets gardes. L'etendue
     va alors jusqu'a sa garde et s'arrete : s'il l'est, l'entiere n'en lit
     que `garde` octets, sauf si une reemission couvre la suite (vue de la
     coupee avec sa longueur, elle prolonge l'etendue ; cachee par la coupe,
     ou a longueur IP nulle sans longueur d'origine, elle ne la prolonge pas,
     et la suite n'est pas comptee). Un segment que la coupe montre coupe
-    annonce sa vraie longueur, et le trou qui le suit est franchi, comme les
-    autres (relecture 9) : la coupee ne distingue pas un paquet perdu par la
+    annonce la longueur que donnent ses en-tetes, et le trou qui le suit est
+    franchi, comme les autres, sauf trou de garde (relecture 9) : la coupee ne distingue pas un paquet perdu par la
     capture, que l'entiere n'a pas non plus, d'un paquet que la coupe a
     prive de son en-tete TCP ou de la suite d'un segment a longueur IP nulle
     sans longueur d'origine, que l'entiere lit. S'y arreter taisait ces
@@ -374,7 +375,10 @@ def messages_tcp_non_lus(segments: Iterable[tuple[int, int, bytes]],
     longueur IP nulle sans longueur d'origine peuvent les tromper dans les
     deux sens ; un sens dont aucun segment ne se montre coupe n'est jamais
     compte, meme quand la coupe a raccourci de tels segments (forme 8 du
-    README). La lecture rejouee ici est celle de `reassemble_stream` puis
+    README). Elle ne recoit ni les drapeaux, ni les fragments, ni la
+    longueur IP elle-meme : TCP Fast Open accepte, un segment fragmente, un
+    paquet mal forme ou un fichier tronque la trompent aussi. La lecture
+    rejouee ici est celle de `reassemble_stream` puis
     `parse_dns_over_tcp`, sur les memes octets."""
     lisibles = []         # (debut, fin, garde possible) lus par l'entiere, par segment
     coupe = False

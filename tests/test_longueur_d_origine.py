@@ -5,10 +5,11 @@ annonce une longueur nulle (verifie sur Windows Server 2025 le 05/12/2026 : pend
 envois de plus d'un MSS ont une longueur IP nulle, de 2 800 a 63 000 octets de charge chacun, 128 octets gardes). La
 charge annoncee devenait les octets gardes : le segment ne paraissait pas coupe, et quand aucun autre segment du sens ne
 l'etait, l'avertissement du DNS porte par TCP se taisait, alors que des reponses n'etaient pas lues. L'enregistrement
-garde la longueur d'origine de la trame (pktmon l'ecrit exacte) : `read_capture` en deduit la vraie charge, pour
-l'avertissement seulement.
+garde la longueur d'origine de la trame (pktmon l'ecrit exacte) : `read_capture` en deduit la charge, pour
+l'avertissement seulement, et seulement quand le champ de longueur IP est nul (relecture 12).
 """
 import json
+import socket
 import struct
 
 import pytest
@@ -23,9 +24,11 @@ LINKTYPE_ETHERNET, LINKTYPE_SLL2 = 1, 276
 
 
 # ------------------------------------------------------------------ ecriture
-def _ecrit(chemin, trames, snaplen=None, forme="pcap_le", orig_vraie=True, linktype=LINKTYPE_ETHERNET):
+def _ecrit(chemin, trames, snaplen=None, forme="pcap_le", orig_vraie=True, linktype=LINKTYPE_ETHERNET,
+           options=False):
     """Capture ecrite a la main, chaque trame coupee a `snaplen`. `orig_vraie` faux : la longueur d'origine ecrite
-    est celle des octets gardes, comme un outil qui ne la garde pas."""
+    est celle des octets gardes, comme un outil qui ne la garde pas. `options` : chaque bloc de paquet pcapng porte
+    un commentaire, comme ceux de Wireshark."""
     snaplen = snaplen or 262144
     recs = []
     for ts, buf in sorted(trames, key=lambda p: p[0]):
@@ -33,8 +36,8 @@ def _ecrit(chemin, trames, snaplen=None, forme="pcap_le", orig_vraie=True, linkt
         recs.append((ts, pris, len(buf) if orig_vraie else len(pris)))
     with open(chemin, "wb") as f:
         if forme.startswith("pcap_"):
-            e = ">" if forme == "pcap_be" else "<"
-            nano = forme == "pcap_nano"
+            e = ">" if forme.endswith("_be") else "<"
+            nano = "nano" in forme
             f.write(struct.pack(e + "IHHiIII", 0xA1B23C4D if nano else 0xA1B2C3D4, 2, 4, 0, 0, snaplen,
                                 linktype))
             for ts, pris, orig in recs:
@@ -48,6 +51,8 @@ def _ecrit(chemin, trames, snaplen=None, forme="pcap_le", orig_vraie=True, linkt
             for ts, pris, orig in recs:
                 us = int(round(ts * 1e6))
                 bourre = pris + b"\x00" * (-len(pris) % 4)
+                if options:   # opt_comment « essai », puis opt_endofopt
+                    bourre += struct.pack(e + "HH", 1, 5) + b"essai\x00\x00\x00" + struct.pack(e + "HH", 0, 0)
                 n = 32 + len(bourre)
                 if forme.startswith("pcapng_pb"):
                     corps = struct.pack(e + "HHIIII", 0, 0, us >> 32, us & 0xFFFFFFFF, len(pris), orig)
@@ -97,7 +102,8 @@ def _ports(deux, port):
     return struct.pack(">HH", port if sp == 53 else sp, port if dp == 53 else dp)
 
 
-FORMES = ["pcap_le", "pcap_be", "pcap_nano", "pcapng_le", "pcapng_be", "pcapng_pb_le"]
+FORMES = ["pcap_le", "pcap_be", "pcap_nano", "pcap_nano_be", "pcapng_le", "pcapng_be", "pcapng_pb_le",
+          "pcapng_pb_be"]
 
 
 @pytest.mark.parametrize("forme", FORMES)
@@ -161,6 +167,58 @@ def test_options_tcp_coupees_ne_comptent_pas_dans_la_charge(tmp_path):
     cap = read_capture(_ecrit(tmp_path / "s128.pcap", trames, 128, linktype=LINKTYPE_SLL2))
     reponse = cap.tcp_packets[4]
     assert (reponse.payload_len, reponse.payload_len_trame) == (36, 1800)
+
+
+@pytest.mark.parametrize("forme", [f for f in FORMES if f.startswith("pcapng")])
+def test_blocs_pcapng_a_options_et_snaplen_impair(tmp_path, forme):
+    # Relecture 12 : un bloc qui porte des options, et 127 octets gardes (bourrage de 1 octet) ; la longueur ecrite
+    # a la fin du bloc dit ou il commence, pas les octets gardes.
+    cap = read_capture(_ecrit(tmp_path / "s127.pcapng", _scene(), 127, forme, options=True))
+    assert [(p.payload_len, p.payload_len_trame) for p in cap.tcp_packets][4:6] == [(73, 1800), (73, 2400)]
+
+
+def test_envoi_du_client_a_longueur_ip_nulle(tmp_path):
+    # Une question de 1 800 octets envoyee en LSO, vers le port 53 : le sens client se deduit comme l'autre.
+    q = _tcp_dns(_dns(0x9401, N1) + b"\x00" * 1770)
+    assert len(q) == 1800
+    trames = _connexion4([(q, [_tcp_dns(_dns(0x9401, N1, True, 0, "10.1.2.3"))])], fin_a=6.0)
+    ts, trame = trames[3]
+    trames[3] = (ts, _longueur_ip_nulle(trame))
+    cap = read_capture(_ecrit(tmp_path / "s128.pcap", trames, 128))
+    question = cap.tcp_packets[3]
+    assert (question.dport, question.payload_len, question.payload_len_trame) == (53, 74, 1800)
+
+
+def test_longueur_ip_non_nulle_mais_trop_courte_ne_donne_rien(tmp_path, capsys):
+    # Relecture 12 : une longueur IP qui n'est pas nulle mais plus courte que les en-tetes TCP (20 octets annonces,
+    # 32 d'en-tete avec les horodatages) est un paquet mal forme. dpkt coupe ses octets a cette longueur ; rien ne
+    # s'en deduit, et rien n'est compte, entier comme coupe.
+    c, s = 1000, 5000
+    q = _tcp_dns(_dns(0x9301, N1))
+    r = _tcp_dns(_dns(0x9301, N1, True, 0, "10.1.2.3") + b"\x00" * 1754)
+    trames = [_tcp6_sll2(0.000, True, TH_SYN, c, 0),
+              _tcp6_sll2(0.001, False, TH_SYN | TH_ACK, s, c + 1),
+              _tcp6_sll2(0.002, True, TH_ACK, c + 1, s + 1),
+              _tcp6_sll2(0.010, True, PA, c + 1, s + 1, q),
+              _tcp6_sll2(0.014, False, PA, s + 1, c + 1 + len(q), r)]
+    ts, trame = trames[4]
+    trames[4] = (ts, trame[:24] + struct.pack(">H", 20) + trame[26:])
+    for snaplen in (None, 128):
+        chemin = _ecrit(tmp_path / f"s{snaplen}.pcap", trames, snaplen, linktype=LINKTYPE_SLL2)
+        assert read_capture(chemin).tcp_packets[4].payload_len_trame is None
+        assert _json(capsys, chemin)[2] == 0
+
+
+def test_trame_plus_courte_que_ses_en_tetes_tcp_ne_donne_rien(tmp_path):
+    # Relecture 12 : longueur IP nulle, mais l'en-tete TCP annonce 60 octets et la trame d'origine n'en porte que
+    # 30 (paquet mal forme), coupee a 60. La charge deduite serait negative : rien n'est deduit.
+    ip = struct.pack(">BBHHHBBH4s4s", 0x45, 0, 0, 1, 0, 64, 6, 0, socket.inet_aton("10.1.2.53"),
+                     socket.inet_aton("10.1.2.9"))
+    tcp = struct.pack(">HHIIBBHHH", 53, 55000, 5000, 1000, 15 << 4, PA, 65535, 0, 0) + b"\x01" * 10
+    trame = b"\x02" * 12 + b"\x08\x00" + ip + tcp
+    assert len(trame) == 64
+    cap = read_capture(_ecrit(tmp_path / "s60.pcap", [(0.0, trame)], 60))
+    assert [(p.payload_len, p.payload_len_trame) for p in cap.tcp_packets] == [(0, None)]
 
 
 def test_derniere_trame_tronquee_par_la_fin_du_fichier(tmp_path):

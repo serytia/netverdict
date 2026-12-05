@@ -252,21 +252,21 @@ STRINGS: dict[str, dict[str, str]] = {
     "report.warn_dns_tcp_coupe": {
         # Les deux verdicts nommes sont les titres des regles dns-no-answer et
         # dns-truncated-no-tcp-retry : les formes 7 et 8 des limites du README.
-        "fr": "attention : sur {n} connexion(s) TCP/53, le snaplen a coupe un "
-              "segment, et au moins un message DNS n'est donc pas lu : le "
+        "fr": "attention : sur {n} connexion(s) TCP/53, la capture a coupe un "
+              "segment, et des messages DNS peuvent ne pas etre lus : le "
               "verdict DNS peut s'y tromper dans les deux sens (une panne "
               "perdue, ou une question repondue rendue en « le serveur DNS ne "
               "repond pas » ou en « aucun repli TCP/53 observe »). Pour les "
               "lire : les trames entieres (capture.sh -s 65535, capture.ps1 "
-              "-FullPackets), ou capture.sh -s 256 quand les messages DNS sont "
+              "-FullPackets), ou capture.sh -s 256 quand les segments TCP/53 sont "
               "courts (limites du README)",
-        "en": "warning: on {n} TCP/53 connection(s), the snaplen cut a "
-              "segment, and at least one DNS message is therefore not read: "
+        "en": "warning: on {n} TCP/53 connection(s), the capture cut a "
+              "segment, and DNS messages may not be read: "
               "the DNS verdict can be wrong both ways there (a lost failure, or "
               "an answered query reported as « the DNS server is not "
               "answering » or « no TCP/53 retry observed »). To read them: "
               "full frames (capture.sh -s 65535, capture.ps1 -FullPackets), or "
-              "capture.sh -s 256 when the DNS messages are short (README "
+              "capture.sh -s 256 when the TCP/53 segments are short (README "
               "limits)",
     },
     "report.warn_dns_unreadable": {

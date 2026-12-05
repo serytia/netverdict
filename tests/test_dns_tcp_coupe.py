@@ -153,6 +153,11 @@ MOYEN = _tcp_dns(_dns(0x1005, _nom(30)) + b"\x00" * 2858)   # 2 908 octets
 PETITS = b"".join(_tcp_dns(_dns(0x1100 + i, _nom(30))) for i in range(300))   # 15 000 octets
 BLOC = M1 * 29                                                 # 1 450 octets, 29 messages
 GRAND = _tcp_dns(_dns(0x1006, _nom(30)) + b"\x00" * 8950)   # 9 000 octets
+# Messages de longueur 11 (invalide) ou 12, puis 20, 30 et 31 ou 30 : 100 octets.
+INVALIDE_11 = b"".join(struct.pack("!H", n) + b"\x01" * n for n in (11, 20, 30, 31))
+VALIDE_12 = b"".join(struct.pack("!H", n) + b"\x01" * n for n in (12, 20, 30, 30))
+# Debut d'un message de 8 300 octets, dans un segment de 100.
+LONG_DEBUT = struct.pack("!H", 8298) + b"\x00" * 98
 
 
 @pytest.mark.parametrize("nom, segments, attendu", [
@@ -268,9 +273,31 @@ GRAND = _tcp_dns(_dns(0x1006, _nom(30)) + b"\x00" * 8950)   # 9 000 octets
     # Debut du flux sans octet, et moins d'un en-tete annonce en tout : la
     # capture entiere ne lirait aucun message non plus.
     ("debut_sans_octet_trop_court", [(1000, 13, b"")], False),
+    # Relecture 12, bords. Treize octets du message suivant (longueur et 11
+    # octets d'en-tete) : la coupee ne lit pas son en-tete, l'entiere si.
+    ("en_tete_suivant_13_octets", [(1000, 100, (M1 + M2)[:63])], True),
+    # Un message qui annonce 11 octets est invalide : la lecture s'arrete la,
+    # coupee ou entiere. A 12, elle continue, et le message coupe compte.
+    ("longueur_invalide_11", [(1000, 100, INVALIDE_11[:40])], False),
+    ("longueur_valide_12", [(1000, 100, VALIDE_12[:40])], True),
+    # Segment entier de 100 octets dont la longueur peut etre cachee, puis
+    # le segment suivant a 8 192 octets de son debut : pas un trou de garde,
+    # franchi. A 8 193, c'en est un : l'etendue s'arrete a la garde.
+    ("garde_franchie_a_8192", [(1000, 100, LONG_DEBUT), (9192, 200, b"\x00" * 42)], True),
+    ("garde_arretee_a_8193", [(1000, 100, LONG_DEBUT), (9193, 200, b"\x00" * 42)], False),
 ])
 def test_messages_tcp_non_lus(nom, segments, attendu):
+    assert len(INVALIDE_11) == len(VALIDE_12) == len(LONG_DEBUT) == 100
     assert messages_tcp_non_lus(segments, GARDE) is attendu, nom
+
+
+def test_la_garde_est_celle_de_l_appelant():
+    # Deux messages de 50 octets dans un segment dont 42 sont gardes : avec
+    # une garde de 50, la capture entiere ne lirait que le premier, deja lu ;
+    # avec 8 192, elle lirait aussi le second (relecture 12).
+    segments = [(1000, 100, (M1 + M2)[:42])]
+    assert messages_tcp_non_lus(segments, 50) is False
+    assert messages_tcp_non_lus(segments, GARDE) is True
 
 
 # ---------------------------------------------------------- de bout en bout
@@ -399,7 +426,7 @@ def test_seul_le_sens_serveur_est_coupe(tmp_path, capsys):
     assert coupe == (1, ["dns-clean", "dns-no-answer"], 1)
 
 
-def test_seul_le_sens_client_est_coupe(tmp_path, capsys):
+def test_seul_le_sens_client_cache_un_message(tmp_path, capsys):
     # A et AAAA dans un segment (60 octets, coupe a 42 : la seconde question
     # n'a que 10 octets d'en-tete) ; le serveur ne repond qu'a A, sa reponse
     # coupee apres son en-tete. Capture entiere : AAAA sans reponse. Coupee :
@@ -425,7 +452,7 @@ def test_a_et_aaaa_dans_le_meme_segment(tmp_path, capsys):
     ])
     entier, coupe = _lue(capsys, tmp_path, "a_aaaa_un_segment", trames)
     assert entier[2] == 0 and coupe[2] == 1
-    assert "dns-servfail" in entier[1]
+    assert "dns-servfail" in entier[1] and "dns-servfail" not in coupe[1]
 
 
 def test_ipv6_avec_horodatages_rien_n_est_lu(tmp_path, capsys):
@@ -464,7 +491,7 @@ def _tcp6_hbh(ts, du_client, flags, seq, ack, charge=b"", cport=55700):
 def test_en_tete_hop_by_hop_n_est_pas_une_coupe(tmp_path, capsys):
     # `plen` compte l'en-tete d'extension : sans le retirer, chaque segment se
     # lisait 8 octets plus long que ses octets, et la capture ENTIERE sortait
-    # « le snaplen a coupe un segment ».
+    # l'avertissement des connexions TCP/53 coupees.
     n = _nom(10)
     q = _tcp_dns(_dns(0xB001, n))
     r = _tcp_dns(_dns(0xB001, n, True, 2))
@@ -480,11 +507,13 @@ def test_en_tete_hop_by_hop_n_est_pas_une_coupe(tmp_path, capsys):
         assert (code, _regles(d), d["stats"]["dns_tcp_cut"]) == (1, ["dns-servfail"], 0)
 
 
-@pytest.mark.parametrize("lang, phrase", [
-    ("fr", "connexion(s) TCP/53, le snaplen a coupe un segment"),
-    ("en", "TCP/53 connection(s), the snaplen cut a segment"),
+@pytest.mark.parametrize("lang, phrase, remede", [
+    ("fr", "connexion(s) TCP/53, la capture a coupe un segment",
+     "(capture.sh -s 65535, capture.ps1 -FullPackets), ou capture.sh -s 256 quand les segments TCP/53 sont courts"),
+    ("en", "TCP/53 connection(s), the capture cut a segment",
+     "(capture.sh -s 65535, capture.ps1 -FullPackets), or capture.sh -s 256 when the TCP/53 segments are short"),
 ])
-def test_la_console_le_dit_dans_les_deux_langues(tmp_path, capsys, lang, phrase):
+def test_la_console_le_dit_dans_les_deux_langues(tmp_path, capsys, lang, phrase, remede):
     n1, n2 = _nom(30), _nom(31)
     trames = _connexion4([
         (_tcp_dns(_dns(0x7001, n1)), [_tcp_dns(_dns(0x7001, n1, True, 0, "10.1.2.3"))]),
@@ -499,3 +528,4 @@ def test_la_console_le_dit_dans_les_deux_langues(tmp_path, capsys, lang, phrase)
     entier, coupe = lus
     assert phrase not in entier
     assert "1 " + phrase in coupe
+    assert remede in coupe
