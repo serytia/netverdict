@@ -361,16 +361,19 @@ the tool you imagine; real execution describes the one that exists.
     then counts the TCP/53 connections where the cut hides at least one
     whole DNS message; it does not change the exit code. A cut that only
     falls in the last message of a direction, its header read, is not
-    counted: that message is read, and nothing comes after it. Nor is the
-    rest of a direction after a segment longer than 8,192 bytes (large
-    zone transfer, segments merged by GRO or TSO): the reader keeps only
-    the first 8,192 bytes of a segment, and the full capture reads no
-    further; a query whose answer comes after it can then come out "no
-    answer", NETWORK, exit code 1, even with full frames. The same goes
-    after a packet the capture lost, but there the warning may count the
-    connection: the cut capture cannot tell that loss from a hole only the
-    cut made (a packet stripped of its TCP header, a segment whose IP
-    header announces a zero length).
+    counted: that message is read, and nothing comes after it. Nor, as a
+    rule, is the rest of a direction after a segment longer than 8,192 bytes
+    (large zone transfer, segments merged by GRO or TSO): the reader keeps
+    only the first 8,192 bytes of a segment, and the full capture reads no
+    further unless a retransmission covers the rest; a query whose answer
+    comes after it can then come out "no answer", NETWORK, exit code 1, even
+    with full frames. The same goes after a packet the capture lost. The
+    warning rebuilds from the cut capture what the full capture would read,
+    and cannot always: after such a loss, it may count the connection, since
+    the cut capture cannot tell that loss from a hole only the cut made (a
+    packet stripped of its TCP header, a segment whose IP header announces a
+    zero length); and when the cut hides a packet the full capture reads, it
+    may stay silent.
 
   When the capture does not even keep the first 12 bytes (IPv6 at
   `-s 68`), DNS is not read at all: no DNS rule applies (SERVFAIL,

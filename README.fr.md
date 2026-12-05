@@ -429,15 +429,18 @@ imagine ; l'execution reelle decrit celui qui existe.
     dernier message d'un sens, son en-tete lu, n'est pas comptee : ce
     message est lu, et rien ne vient apres. La suite d'un sens apres un
     segment de plus de 8 192 octets (gros transfert de zone, segments
-    regroupes par GRO ou TSO) ne l'est pas non plus : le lecteur ne garde
-    que les 8 192 premiers octets d'un segment, et la capture entiere ne
-    lit pas davantage ; une question dont la reponse vient apres peut alors
-    sortir « pas de reponse », RESEAU, code de retour 1, meme en trames
-    entieres. Il en va de meme apres un paquet que la capture a perdu, mais
-    l'avertissement peut alors compter la connexion : la capture coupee ne
-    distingue pas cette perte d'un trou que seule la coupe a creuse (paquet
-    prive de son en-tete TCP, segment dont l'en-tete IP annonce une longueur
-    nulle).
+    regroupes par GRO ou TSO) ne l'est en general pas non plus : le lecteur
+    ne garde que les 8 192 premiers octets d'un segment, et la capture
+    entiere ne lit pas davantage, sauf si une reemission couvre la suite ;
+    une question dont la reponse vient apres peut alors sortir « pas de
+    reponse », RESEAU, code de retour 1, meme en trames entieres. Il en va
+    de meme apres un paquet que la capture a perdu. L'avertissement rebatit
+    depuis la capture coupee ce que lirait la capture entiere, et ne le peut
+    pas toujours : apres une telle perte, il peut compter la connexion, la
+    coupee ne distinguant pas cette perte d'un trou que seule la coupe a
+    creuse (paquet prive de son en-tete TCP, segment dont l'en-tete IP
+    annonce une longueur nulle) ; et quand la coupe cache un paquet que la
+    capture entiere lit, il peut se taire.
 
   Quand la capture ne garde meme pas les 12 premiers octets (IPv6 a
   `-s 68`), le DNS n'est pas lu du tout : aucune regle DNS ne s'applique

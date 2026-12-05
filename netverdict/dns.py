@@ -334,8 +334,8 @@ def messages_tcp_non_lus(segments: Iterable[tuple[int, int, bytes]],
 
     La reference est ce que lirait la capture ENTIERE, rebatie depuis la
     coupee : la charge annoncee de chaque segment, bornee par la garde, en
-    numeros de sequence ; un message n'y est lu que si ses 14 premiers octets
-    (longueur et en-tete) y tiennent. Un trou de la coupee n'arrete
+    numeros de sequence ; un message n'y est lu que si ses 14 premiers
+    octets (longueur et en-tete) y tiennent. Un trou de la coupee n'arrete
     l'etendue que dans deux cas : un saut de 2**31 ou plus (retour a zero
     des numeros, que `reassemble_stream` ne traite pas : l'entiere s'y
     arrete aussi), et la garde d'un segment qui peut etre plus long que
@@ -343,24 +343,30 @@ def messages_tcp_non_lus(segments: Iterable[tuple[int, int, bytes]],
     Peut l'etre un segment qui l'annonce, ou qui ne parait pas coupe : un
     en-tete IP de longueur nulle (capture prise avant la segmentation TSO ou
     LSO) cache sa longueur, et sa charge annoncee devient les octets gardes.
-    S'il l'est, l'entiere n'en lit que `garde` octets et s'arrete ;
-    l'etendue va jusque-la. Un segment que la coupe montre coupe annonce sa
-    vraie longueur, et le trou qui le suit est franchi, comme les autres
-    (relecture 9) : la coupee ne distingue pas un paquet perdu par la
-    capture, que l'entiere n'a pas non plus, d'un paquet que la coupe a
-    prive de son en-tete TCP ou de la suite d'un segment a longueur IP
-    nulle, que l'entiere lit. S'y arreter taisait ces derniers ; la suite
-    d'un sens apres une perte de la capture est donc comptee, bien que
-    l'entiere ne la lise pas non plus. Ne comptent pas : une coupe qui ne
-    tombe que dans le dernier message, son en-tete lu (ce message est deja
-    marque `capture_truncated`, et rien ne vient apres) ; ce qui suit un
-    retour a zero des numeros ou la garde d'un segment, celle-ci supposee
-    aussi pour un segment qui ne parait pas coupe et dont la longueur est
-    vraie, quand des octets caches par la coupe le suivent et que les deux
-    depassent `garde` octets (l'entiere lit alors ce qui suit, et ce n'est
-    pas compte) ; un message qui annonce moins de 12 octets (la lecture s'y
-    arrete aussi sur une capture entiere). La lecture rejouee ici est celle
-    de `reassemble_stream` puis `parse_dns_over_tcp`, sur les memes octets."""
+    L'etendue va alors jusqu'a sa garde et s'arrete : s'il l'est, l'entiere
+    n'en lit que `garde` octets, sauf si une reemission couvre la suite (vue
+    de la coupee, elle prolonge l'etendue ; cachee par la coupe, elle ne la
+    prolonge pas, et la suite n'est pas comptee). Un segment que la coupe
+    montre coupe annonce sa vraie longueur, et le trou qui le suit est
+    franchi, comme les autres (relecture 9) : la coupee ne distingue pas un
+    paquet perdu par la capture, que l'entiere n'a pas non plus, d'un paquet
+    que la coupe a prive de son en-tete TCP ou de la suite d'un segment a
+    longueur IP nulle, que l'entiere lit. S'y arreter taisait ces derniers ;
+    la suite d'un sens apres une perte de la capture est donc comptee, bien
+    que l'entiere ne la lise pas non plus. Ne comptent pas, en general : une
+    coupe qui ne tombe que dans le dernier message, son en-tete lu (ce
+    message est deja marque `capture_truncated`, et rien ne vient apres) ;
+    ce qui suit un retour a zero des numeros ou la garde d'un segment,
+    celle-ci supposee aussi pour un segment qui ne parait pas coupe et dont
+    la longueur est vraie, quand des octets caches par la coupe le suivent
+    et que les deux depassent `garde` octets (l'entiere lit alors ce qui
+    suit, et ce n'est pas compte) ; un message qui annonce moins de 12
+    octets (la lecture s'y arrete aussi sur une capture entiere). Ces regles
+    rebatissent l'entiere depuis la coupee, qui ne montre pas tout : une
+    perte, une reemission ou un paquet que la coupe cache peuvent les
+    tromper dans les deux sens (forme 8 du README). La lecture rejouee ici
+    est celle de `reassemble_stream` puis `parse_dns_over_tcp`, sur les
+    memes octets."""
     lisibles = []         # (debut, fin, garde possible) lus par l'entiere, par segment
     coupe = False
     captures = []
