@@ -413,6 +413,22 @@ the tool you imagine; real execution describes the one that exists.
   segment is 164 bytes over IPv6 and 184 over IPv4. Two DNS messages in
   the same segment count together. Longer headers reduce these budgets.
   Use `capture.sh -s 262144` to keep up to 262,144 bytes per frame.
+- Reading DNS carried by TCP also errs on full captures, in known shapes.
+  A TCP retry after a truncated answer that goes over a TCP/53 connection
+  already open can come out "Truncated DNS answer and no TCP/53 retry
+  observed", NETWORK, exit code 1, on healthy traffic. After a
+  retransmission longer than a copy already captured at the same sequence
+  number, after an accepted TCP Fast Open, or on a capture that starts on
+  a keepalive probe or in the middle of an answer, the rest of a direction
+  may not be read: a failure that follows can be lost, or a query come out
+  "no answer". An IPv6 atomic fragment followed by another extension
+  header is not read by dpkt: its packets count as unreadable, and a
+  connection built that way disappears.
+- On a pktmon capture of a Windows sender (`capture.ps1`), a send longer
+  than one MSS can keep a zero IP length: when reading, it counts only for
+  its kept bytes, and the bytes of a flow are under-counted (the measured
+  transfer, 400,081 bytes sent, reads as 1,487 bytes). The two copies
+  pktmon writes of each packet do not all get past the duplicate filter.
 - `compare` is experimental: it matches segments by exact sequence number
   and length. Between two real hosts, segmentation offload (TSO, GSO, GRO)
   can cut the same bytes differently at each capture point, and `compare`
