@@ -616,8 +616,15 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                 try:
                     if isinstance(ip, dpkt.ip.IP):
                         payload_len = ip.len - (ip.hl * 4) - (tcp.off * 4)
-                    else:  # IPv6 sans extensions (le cas courant)
-                        payload_len = ip.plen - (tcp.off * 4)
+                    else:
+                        # IPv6 : plen compte aussi les en-tetes d'extension
+                        # (hop-by-hop, options de destination, routage,
+                        # fragment). Les laisser dedans allongeait chaque
+                        # segment de leur taille : la suite du flux passait
+                        # pour des retransmissions, et un flux sain sortait
+                        # RESEAU.
+                        payload_len = ip.plen - (tcp.off * 4) - sum(
+                            h.length for h in getattr(ip, "all_extension_headers", ()))
                     if payload_len < 0:
                         raise ValueError
                 except Exception:
