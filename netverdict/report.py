@@ -285,7 +285,8 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
                    dns_verdicts: Optional[list] = None,
                    dns_links: Optional[dict] = None,
                    udp_verdicts: Optional[list] = None,
-                   dns_orphelines: int = 0) -> None:
+                   dns_orphelines: int = 0,
+                   dns_tcp_coupees: int = 0) -> None:
     con = console or Console()
     st = cap.stats
     # Suspects rattaches a chaque flux. Indexe par position dans `verdicts`,
@@ -334,6 +335,11 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
                        style="bold yellow"))
     if dns_orphelines:
         con.print(Text(t("report.warn_dns_orphelins", lang, n=dns_orphelines),
+                       style="bold yellow"))
+    # Le DNS porte par TCP lu jusqu'a la coupe seulement : ce qui suit n'est
+    # pas dans le rapport, et rien d'autre ne le dit.
+    if dns_tcp_coupees:
+        con.print(Text(t("report.warn_dns_tcp_coupe", lang, n=dns_tcp_coupees),
                        style="bold yellow"))
     if st.unsupported_linktype:
         con.print(Text(t("report.warn_linktype", lang), style="bold red"))
@@ -625,7 +631,8 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
             dns_verdicts: Optional[list] = None,
             dns_links: Optional[dict] = None,
             udp_verdicts: Optional[list] = None,
-            dns_orphelines: int = 0) -> str:
+            dns_orphelines: int = 0,
+            dns_tcp_coupees: int = 0) -> str:
     """Rapport machine.
 
     Les CLES et les JETONS (verdict, confidence, side) ne suivent PAS la
@@ -645,6 +652,7 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
                   "parse_errors": st.parse_errors,
                   "dns_unreadable": st.dns_unreadable,
                   "dns_orphelins": dns_orphelines,
+                  "dns_tcp_cut": dns_tcp_coupees,
                   "udp_dup_capture_skipped": st.udp_dup_capture,
                   "linktype": st.linktype,
                   "mixed_linktypes": st.mixed_linktypes},

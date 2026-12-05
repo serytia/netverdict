@@ -317,6 +317,85 @@ def parse_dns_over_tcp(ts: float, src: str, dst: str, sport: int, dport: int,
     return out
 
 
+def messages_tcp_non_lus(segments: Iterable[tuple[int, int, bytes]],
+                         garde: int) -> bool:
+    """Estime si des en-tetes DNS peuvent manquer dans un sens d'un flux TCP/53.
+
+    Chaque triplet donne un numero de sequence, une longueur de charge et les
+    premiers octets gardes par le lecteur. La CLI fournit la charge TCP deduite
+    `payload_len_trame` si elle est disponible, sinon `payload_len`.
+    Ce dernier champ peut lui-meme se reduire aux octets presents chez dpkt.
+    La CLI construit ces triplets avec les paquets retenus dans le flux.
+
+    Il faut au moins un segment dont les octets gardes sont moins nombreux
+    que min(longueur annoncee, garde). Pour estimer la lecture de reference,
+    on ordonne les intervalles en sequence et on borne chacun par la garde.
+    Un trou d'au moins 2**31 octets arrete le parcours. Pour un autre trou,
+    il faut deux conditions pour arreter l'etendue. Le segment suivant
+    commence au-dela de la garde de celui qui fixe la fin. Ce dernier
+    annonce plus que la garde ou conserve au moins sa longueur annoncee. La fin est alors prolongee
+    au besoin jusqu'a la garde du segment de reference.
+    Les autres trous sont franchis pour les besoins de l'estimation.
+
+    On compare cette etendue aux messages dont le prefixe de deux octets
+    et les douze octets d'en-tete sont lisibles dans le flux reassemble.
+    Si le debut de l'etendue n'a laisse aucun octet, sa taille suffit a
+    l'estimation. Un prefixe atteint annoncant moins de douze octets
+    interrompt le calcul. Un corps incomplet peut deja avoir un en-tete lu.
+
+    L'etendue estimee peut differer de celle que lirait le fichier entier.
+    Les triplets ne donnent ni la cause d'un manque, ni les drapeaux TCP,
+    ni les paquets perdus ou ecartes en amont. Voir les limites DNS/TCP.
+    """
+    lisibles = []         # (debut, fin estimee, garde possible)
+    coupe = False
+    captures = []
+    for seq, annonce, octets in segments:
+        if annonce <= 0:
+            continue
+        lisible = min(annonce, garde)
+        # On envisage la garde si l'annonce la depasse ou si les octets
+        # gardes couvrent l'annonce, qui peut sous-estimer la charge.
+        lisibles.append((seq, seq + lisible, annonce > garde or len(octets) >= annonce))
+        if len(octets) < lisible:
+            coupe = True
+        if octets:
+            captures.append((seq, octets))
+    if not coupe:
+        return False
+    # A bornes egales, le tri place False avant True pour le dernier champ.
+    # Une copie qui n'etend pas la fin ne remplace pas le choix precedent.
+    lisibles.sort()
+    debut, fin, garde_possible = lisibles[0]
+    depart = debut        # debut du segment qui finit a `fin`
+    for d, f, g in lisibles[1:]:
+        if d > fin:       # trou entre les intervalles annonces et bornes
+            if d - fin >= 2 ** 31:
+                break     # ecart compatible avec un retour a zero des sequences
+            if garde_possible and d - depart > garde:
+                # Borne estimee si le trou vient de la garde de ce segment.
+                fin = max(fin, depart + garde)
+                break
+        if f > fin:
+            fin, depart, garde_possible = f, d, g
+    entete = 2 + _HDR_LEN
+    if not captures or min(seq for seq, _ in captures) != debut:
+        # Sans octet au depart estime, seule l'etendue indique si un
+        # prefixe et un en-tete pourraient tenir.
+        return fin - debut >= entete
+    flux, _complet = reassemble_stream(captures)
+    pos = fin_lue = 0
+    while pos + 2 <= len(flux):
+        (taille,) = struct.unpack_from("!H", flux, pos)
+        if taille < _HDR_LEN:
+            return False  # la longueur lue est trop petite pour un en-tete DNS
+        if pos + entete > len(flux):
+            break         # en-tete coupe : parse_dns_over_tcp s'arrete la
+        fin_lue = pos = pos + 2 + taille
+    # Place suffisante pour un autre en-tete dans l'etendue estimee ?
+    return fin - debut >= fin_lue + entete
+
+
 @dataclass
 class DnsResolution:
     """Toutes les tentatives d'un client pour resoudre UN nom, et l'issue."""

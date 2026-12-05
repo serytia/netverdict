@@ -249,6 +249,21 @@ STRINGS: dict[str, dict[str, str]] = {
               "name) — a « the DNS server is not answering » verdict below may "
               "concern a query whose answer IS in this file",
     },
+    "report.warn_dns_tcp_coupe": {
+        # Deux verdicts possibles sur une question dont la reponse echappe au lecteur.
+        "fr": "attention : sur {n} connexion(s) TCP/53, des messages DNS peuvent "
+              "manquer au rapport. Une panne peut passer inapercue ou une question "
+              "repondue etre signalee « le serveur DNS ne repond pas » ou "
+              "« aucun repli TCP/53 observe ». Si la taille enregistree etait "
+              "limitee, une nouvelle capture peut garder plus d'octets avec "
+              "capture.sh -s 262144 (Linux) ou capture.ps1 -FullPackets (Windows).",
+        "en": "warning: on {n} TCP/53 connection(s), DNS messages may be missing "
+              "from the report. A failure may go unnoticed or an answered query "
+              "may be reported as « the DNS server is not answering » or "
+              "« no TCP/53 retry observed ». If recorded packet size was limited, "
+              "a new capture may retain more bytes with capture.sh -s 262144 "
+              "(Linux) or capture.ps1 -FullPackets (Windows).",
+    },
     "report.warn_dns_unreadable": {
         "fr": "attention : {n} datagramme(s) UDP/53 trop courts pour porter "
               "meme un en-tete DNS, ignores",
