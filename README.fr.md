@@ -483,6 +483,28 @@ imagine ; l'execution reelle decrit celui qui existe.
   meme segment comptent ensemble. Des en-tetes plus longs reduisent ces
   budgets. Pour garder jusqu'a 262 144 octets par trame, utiliser
   `capture.sh -s 262144`.
+- La lecture du DNS porte par TCP se trompe aussi sur des captures
+  entieres, dans des formes connues. Un repli TCP apres une reponse
+  tronquee qui emprunte une connexion TCP/53 deja ouverte peut sortir
+  « Reponse DNS tronquee et aucun repli TCP/53 observe », RESEAU, code de
+  retour 1, sur du trafic sain. Apres une retransmission plus longue
+  qu'une copie deja capturee au meme numero, apres un TCP Fast Open
+  accepte, ou sur une capture qui commence sur une sonde keepalive ou au
+  milieu d'une reponse, la suite d'un sens peut ne pas etre lue : une
+  panne qui suit peut se perdre, ou une question sortir « pas de
+  reponse ». Si l'en-tete IPv6 de base annonce un fragment atomique,
+  suivi d'options de destination puis de TCP, dpkt 1.9.8 ne decode pas
+  le paquet. Dans les captures Ethernet et SLL2 testees, les paquets de
+  cette connexion sont comptes comme illisibles et aucun flux TCP
+  n'apparait.
+- Sur une capture pktmon d'un emetteur Windows (`capture.ps1`), un envoi
+  plus long qu'un MSS peut garder une longueur IP nulle. Si la capture
+  ne garde qu'une partie des donnees TCP, le rapport peut sous-estimer
+  le volume envoye. Dans le transfert HTTP mesure, avec une limite de
+  128 octets par trame, il affiche 1 487 octets cote client pour
+  400 081 envoyes. Chacun des 52 paquets distincts figurait deux fois
+  dans cette capture, et certaines copies en double ont subsiste apres
+  le filtrage.
 - `compare` est experimental : il apparie les segments par numero de
   sequence et longueur exacts. Entre deux machines reelles, le decoupage
   materiel (TSO, GSO, GRO) peut couper les memes octets differemment a
