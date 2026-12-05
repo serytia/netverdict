@@ -421,14 +421,17 @@ the tool you imagine; real execution describes the one that exists.
   number, after an accepted TCP Fast Open, or on a capture that starts on
   a keepalive probe or in the middle of an answer, the rest of a direction
   may not be read: a failure that follows can be lost, or a query come out
-  "no answer". An IPv6 atomic fragment followed by another extension
-  header is not read by dpkt: its packets count as unreadable, and a
-  connection built that way disappears.
+  "no answer". If the base IPv6 header points to an atomic fragment,
+  followed by Destination Options and then TCP, dpkt 1.9.8 cannot decode
+  the packet. In the Ethernet and SLL2 captures tested, packets from that
+  connection count as unreadable and no TCP flow is reported.
 - On a pktmon capture of a Windows sender (`capture.ps1`), a send longer
-  than one MSS can keep a zero IP length: when reading, it counts only for
-  its kept bytes, and the bytes of a flow are under-counted (the measured
-  transfer, 400,081 bytes sent, reads as 1,487 bytes). The two copies
-  pktmon writes of each packet do not all get past the duplicate filter.
+  than one MSS can have a zero IP length. If the capture keeps only part
+  of the TCP payload, the report can undercount the bytes sent. In the
+  measured HTTP transfer, captured at up to 128 bytes per frame, the
+  report shows 1,487 client-to-server bytes for 400,081 sent. Each of the
+  52 distinct packets appeared twice in this capture, and some duplicates
+  remained after filtering.
 - `compare` is experimental: it matches segments by exact sequence number
   and length. Between two real hosts, segmentation offload (TSO, GSO, GRO)
   can cut the same bytes differently at each capture point, and `compare`

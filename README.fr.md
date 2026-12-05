@@ -492,15 +492,19 @@ imagine ; l'execution reelle decrit celui qui existe.
   accepte, ou sur une capture qui commence sur une sonde keepalive ou au
   milieu d'une reponse, la suite d'un sens peut ne pas etre lue : une
   panne qui suit peut se perdre, ou une question sortir « pas de
-  reponse ». Un fragment atomique IPv6 suivi d'un autre en-tete
-  d'extension n'est pas lu par dpkt : ses paquets comptent parmi les
-  illisibles, et une connexion ainsi faite disparait.
+  reponse ». Si l'en-tete IPv6 de base annonce un fragment atomique,
+  suivi d'options de destination puis de TCP, dpkt 1.9.8 ne decode pas
+  le paquet. Dans les captures Ethernet et SLL2 testees, les paquets de
+  cette connexion sont comptes comme illisibles et aucun flux TCP
+  n'apparait.
 - Sur une capture pktmon d'un emetteur Windows (`capture.ps1`), un envoi
-  plus long qu'un MSS peut garder une longueur IP nulle : dans la lecture,
-  il ne compte que pour ses octets gardes, et les octets d'un flux sont
-  sous-comptes (le transfert mesure, 400 081 octets envoyes, se lit 1 487
-  octets). Les deux copies que pktmon ecrit de chaque paquet ne passent
-  pas toutes le filtre des doublons.
+  plus long qu'un MSS peut garder une longueur IP nulle. Si la capture
+  ne garde qu'une partie des donnees TCP, le rapport peut sous-estimer
+  le volume envoye. Dans le transfert HTTP mesure, avec une limite de
+  128 octets par trame, il affiche 1 487 octets cote client pour
+  400 081 envoyes. Chacun des 52 paquets distincts figurait deux fois
+  dans cette capture, et certaines copies en double ont subsiste apres
+  le filtrage.
 - `compare` est experimental : il apparie les segments par numero de
   sequence et longueur exacts. Entre deux machines reelles, le decoupage
   materiel (TSO, GSO, GRO) peut couper les memes octets differemment a
