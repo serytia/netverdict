@@ -332,39 +332,55 @@ def messages_tcp_non_lus(segments: Iterable[tuple[int, int, bytes]],
     (`pcap.MAX_TCP_PAYLOAD_KEPT`) ; une charge raccourcie par le lecteur
     lui-meme n'est pas une coupe de la capture.
 
-    Ne comptent pas : une coupe qui ne tombe que dans le dernier message,
-    son en-tete lu (ce message est deja marque `capture_truncated`, et rien
-    ne vient apres) ; un trou sans aucun segment coupe (paquet perdu par la
-    capture : ce n'est pas le snaplen) ; un message qui annonce moins de 12
-    octets (la lecture s'y arrete aussi sur une capture entiere : ce qui suit
-    n'est pas perdu par la coupe). La lecture rejouee ici est celle de
-    `reassemble_stream` puis `parse_dns_over_tcp`, sur les memes octets."""
-    debut = fin = None    # etendue annoncee du flux, en numeros de sequence
+    La reference est ce que lirait la capture ENTIERE : la charge annoncee de
+    chaque segment, bornee par la garde, d'un seul tenant depuis le debut du
+    flux ; la lecture s'arrete au premier trou (paquet perdu par la capture,
+    octets que la garde ecarte), et un message n'y est lu que si ses 14
+    premiers octets (longueur et en-tete) y tiennent. Ne comptent donc pas :
+    une coupe qui ne tombe que dans le dernier message, son en-tete lu (ce
+    message est deja marque `capture_truncated`, et rien ne vient apres) ;
+    ce qui suit un trou ou la garde du lecteur, que la capture entiere ne lit
+    pas non plus ; un message qui annonce moins de 12 octets (la lecture s'y
+    arrete aussi sur une capture entiere). La lecture rejouee ici est celle
+    de `reassemble_stream` puis `parse_dns_over_tcp`, sur les memes octets."""
+    lisibles = []         # (debut, fin) que la capture entiere lirait, par segment
     coupe = False
     captures = []
     for seq, annonce, octets in segments:
         if annonce <= 0:
             continue
-        debut = seq if debut is None else min(debut, seq)
-        fin = seq + annonce if fin is None else max(fin, seq + annonce)
-        if len(octets) < min(annonce, garde):
+        lisible = min(annonce, garde)
+        lisibles.append((seq, seq + lisible))
+        if len(octets) < lisible:
             coupe = True
         if octets:
             captures.append((seq, octets))
     if not coupe:
         return False
+    # Etendue que la capture entiere lirait d'un seul tenant depuis le debut.
+    lisibles.sort()
+    debut, fin = lisibles[0]
+    for d, f in lisibles[1:]:
+        if d > fin:
+            break         # trou : la capture entiere s'arrete la aussi
+        fin = max(fin, f)
+    entete = 2 + _HDR_LEN
     if not captures or min(seq for seq, _ in captures) != debut:
-        return True       # le debut du flux n'a laisse aucun octet
+        # Le debut du flux n'a laisse aucun octet : perdu si la capture
+        # entiere en lirait au moins un en-tete.
+        return fin - debut >= entete
     flux, _complet = reassemble_stream(captures)
     pos = fin_lue = 0
     while pos + 2 <= len(flux):
         (taille,) = struct.unpack_from("!H", flux, pos)
         if taille < _HDR_LEN:
             return False  # message invalide : la lecture s'arrete la, coupe ou pas
-        if pos + 2 + _HDR_LEN > len(flux):
+        if pos + entete > len(flux):
             break         # en-tete coupe : parse_dns_over_tcp s'arrete la
         fin_lue = pos = pos + 2 + taille
-    return fin - debut > fin_lue
+    # Le message suivant commence a fin_lue : la capture entiere en lirait
+    # l'en-tete s'il tient dans son etendue.
+    return fin - debut >= fin_lue + entete
 
 
 @dataclass

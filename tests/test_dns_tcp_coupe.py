@@ -8,6 +8,9 @@ TCP rien n'est lu du tout. C'est la forme 8 des limites du README ; la forme
 le disait : le rapport compte maintenant les connexions TCP/53 dont la coupe
 cache au moins un message DNS entier, sans compter celles ou la coupe ne
 tombe que dans le dernier message, son en-tete lu (le repli TCP ordinaire).
+La reference est ce que lirait la capture entiere (relecture 8) : ce qu'elle
+ne lit pas non plus (apres un trou, au-dela de la garde du lecteur) n'est pas
+compte.
 
 Chaque capture est lue en entier puis coupee, comme tcpdump -s.
 """
@@ -143,6 +146,7 @@ def _lue(capsys, tmp_path, nom, trames, linktype=LINKTYPE_ETHERNET):
 M1 = _tcp_dns(_dns(0x1001, _nom(30)))          # 50 octets : coupe a 42
 M2 = _tcp_dns(_dns(0x1002, _nom(30)))
 M3 = _tcp_dns(_dns(0x1003, _nom(30)))
+GROS = _tcp_dns(_dns(0x1004, _nom(30)) + b"\x00" * 9950)   # 10 000 octets
 
 
 @pytest.mark.parametrize("nom, segments, attendu", [
@@ -191,6 +195,36 @@ M3 = _tcp_dns(_dns(0x1003, _nom(30)))
     # debut du flux est le plus petit numero, pas le premier segment liste.
     ("desordre_coupe_dans_le_dernier", [(1050, 50, M2), (1000, 50, M1), (1100, 50, M3[:42])],
      False),
+    # Relecture 8 : la reference est ce que lirait la capture ENTIERE.
+    # Un segment de plus de GARDE octets (transfert de zone, segments
+    # regroupes par GRO), coupe par la capture, puis la suite : la capture
+    # entiere ne lit pas non plus ce qui suit la garde. Pas d'avertissement.
+    ("garde_puis_suite", [(1000, len(GROS), GROS[:42]), (1000 + len(GROS), 50, M2[:42])],
+     False),
+    # Le message suivant commence avant la garde : la capture entiere en
+    # lirait l'en-tete, la coupee non.
+    ("garde_message_suivant_dans_la_garde", [(1000, 9000, (M1 + GROS)[:42])], True),
+    # Paquet perdu par la capture avant un segment coupe : la lecture
+    # s'arrete au trou, sur la capture entiere aussi.
+    ("trou_avant_le_segment_coupe", [(1000, 50, M1), (1100, 50, M3[:42])], False),
+    # TCP Fast Open refuse : les donnees du SYN sont placees au numero
+    # initial, la question renvoyee un octet plus loin. Rien d'autre a lire.
+    ("fast_open_refuse", [(999, 50, M1[:42]), (1000, 50, M1[:42])], False),
+    # Retour a zero des numeros de sequence : la lecture part des plus petits
+    # numeros, sur la capture entiere aussi, et ne franchit pas le saut.
+    ("bouclage_des_numeros", [(2**32 - 20, 50, M1[:42]), (30, 50, M2[:42])], False),
+    # L'en-tete du message suivant tient tout juste (longueur et 12 octets)
+    # dans ce que lirait la capture entiere : perdu par la coupe.
+    ("en_tete_suivant_tout_juste", [(1000, 64, (M1 + M2)[:42])], True),
+    # Un octet de moins : la capture entiere ne le lirait pas non plus.
+    ("en_tete_suivant_incomplet", [(1000, 63, (M1 + M2)[:42])], False),
+    # Retransmission d'une partie interieure : l'etendue reste celle du
+    # segment le plus long, et le second message n'est pas lu.
+    ("retransmission_partielle_dedans", [(1000, 100, (M1 + M2)[:42]),
+                                         (1020, 30, (M1 + M2)[20:50])], True),
+    # Debut du flux sans octet, et moins d'un en-tete annonce en tout : la
+    # capture entiere ne lirait aucun message non plus.
+    ("debut_sans_octet_trop_court", [(1000, 13, b"")], False),
 ])
 def test_messages_tcp_non_lus(nom, segments, attendu):
     assert messages_tcp_non_lus(segments, GARDE) is attendu, nom
@@ -245,6 +279,25 @@ def test_deux_connexions_comptees_une_a_une(tmp_path, capsys):
     trames = _connexion4(echanges, cport=55001) + _connexion4(echanges, cport=55002)
     entier, coupe = _lue(capsys, tmp_path, "deux_connexions", trames)
     assert (entier[2], coupe[2]) == (0, 2)
+
+
+def test_gros_segment_puis_suite_n_accuse_pas_le_snaplen(tmp_path, capsys):
+    # Relecture 8 : une reponse de plus de 8 192 octets en un seul segment
+    # (comme apres GRO), puis l'echange suivant. Le lecteur ne garde que 8 192
+    # octets d'un segment : la capture entiere ne lit pas non plus la reponse
+    # suivante. Coupee a 96 (questions entieres, reponse coupee apres son
+    # en-tete), la lecture est la meme, et l'avertissement n'accuse pas le
+    # snaplen : des trames entieres n'y changeraient rien.
+    n1, n2 = _nom(20), _nom(21)
+    gros = _tcp_dns(_dns(0x5001, n1, True, 0, "10.1.2.3") + b"\x00" * 9950)
+    assert len(gros) > GARDE + 1000
+    trames = _connexion4([
+        (_tcp_dns(_dns(0x5001, n1)), [gros]),
+        (_tcp_dns(_dns(0x5002, n2)), [_tcp_dns(_dns(0x5002, n2, True, 2))]),
+    ], fin_a=6.0)
+    entier, coupe = _lue(capsys, tmp_path, "gros_segment", trames)
+    assert entier[2] == coupe[2] == 0
+    assert entier[:2] == coupe[:2]
 
 
 def test_seul_le_sens_serveur_est_coupe(tmp_path, capsys):
