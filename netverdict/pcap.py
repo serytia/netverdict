@@ -22,7 +22,7 @@ import zlib
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Iterator, Optional
+from typing import BinaryIO, Callable, Iterator, Optional
 
 import dpkt
 
@@ -104,6 +104,13 @@ class TcpPkt:
     # exception parce que c'est le repli obligatoire d'une reponse tronquee :
     # sans ces octets, on sait qu'un repli a eu lieu mais pas ce qu'il a donne.
     payload: bytes = b""
+    # Charge d'un segment du port 53 dont l'en-tete IP annonce une longueur
+    # nulle (envoi LSO ou TSO capture avant sa segmentation : c'est ce que
+    # pktmon garde sur un serveur Windows) et que la capture a coupe :
+    # `payload_len` ne vaut alors que les octets gardes, et la vraie charge se
+    # deduit de la longueur d'origine de la trame, que l'enregistrement garde.
+    # Seul l'avertissement du DNS porte par TCP la lit ; None sinon.
+    payload_len_trame: Optional[int] = None
 
     @property
     def syn(self) -> bool: return bool(self.flags & dpkt.tcp.TH_SYN)
@@ -342,6 +349,70 @@ def _open_reader(f: BinaryIO, lang: str = DEFAULT_LANG):
     raise ValueError(t("err.pcap_format", lang))
 
 
+def _lecteur_longueur_d_origine(f: BinaryIO) -> Optional[Callable[[int], Optional[int]]]:
+    """Fonction qui rend la longueur d'origine (`orig_len`) de l'enregistrement
+    que le lecteur dpkt vient de rendre, ou None.
+
+    dpkt ne rend que l'heure et les octets gardes. La longueur d'origine est
+    relue dans l'en-tete de l'enregistrement, juste avant la position courante
+    du fichier (pcap : 16 octets avant les octets gardes ; pcapng : le bloc
+    que donne la longueur ecrite a sa fin), puis la position est rendue telle
+    quelle : la lecture de dpkt reprend au meme octet. Un en-tete dont les
+    octets gardes ne sont pas ceux que dpkt a rendus ne vaut rien (None)."""
+    try:
+        ici = f.tell()
+        f.seek(0)
+        tete = f.read(12)
+        f.seek(ici)
+    except (OSError, ValueError):
+        return None
+
+    if tete[:4] in PCAP_MAGICS:
+        e = "<" if tete[:4] in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
+
+        def en_tete(fin: int, gardes: int) -> Optional[tuple[int, int]]:
+            f.seek(fin - gardes - 16)
+            _sec, _frac, caplen, orig = struct.unpack(e + "IIII", f.read(16))
+            return caplen, orig
+    elif tete[:4] == PCAPNG_MAGIC:
+        if tete[8:12] == b"\x4d\x3c\x2b\x1a":
+            e = "<"
+        elif tete[8:12] == b"\x1a\x2b\x3c\x4d":
+            e = ">"
+        else:
+            return None
+
+        def en_tete(fin: int, gardes: int) -> Optional[tuple[int, int]]:
+            f.seek(fin - 4)
+            n = struct.unpack(e + "I", f.read(4))[0]
+            f.seek(fin - n)
+            # Bloc de paquet etendu (6) ou ancien bloc de paquet (2) : les
+            # deux ont les octets gardes a +20 et la longueur d'origine a +24.
+            typ, n2, _if, _th, _tl, caplen, orig = struct.unpack(e + "7I", f.read(28))
+            if typ not in (2, 6) or n2 != n:
+                return None
+            return caplen, orig
+    else:
+        return None
+
+    def lire(gardes: int) -> Optional[int]:
+        try:
+            fin = f.tell()
+        except (OSError, ValueError):
+            return None
+        try:
+            lu = en_tete(fin, gardes)
+        except (OSError, ValueError, struct.error):
+            lu = None
+        finally:
+            f.seek(fin)
+        if lu is None or lu[0] != gardes:
+            return None
+        return lu[1]
+
+    return lire
+
+
 def _ip_from_frame(buf: bytes, linktype: int):
     """Extrait le paquet IP (dpkt.ip.IP ou ip6.IP6) de la trame, selon linktype.
 
@@ -569,6 +640,7 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
     st.mixed_linktypes = _detect_mixed_linktypes(path)
     with open(path, "rb") as f:
         reader = _open_reader(f, lang)
+        longueur_d_origine = _lecteur_longueur_d_origine(f)
         st.linktype = getattr(reader, "datalink", lambda: -1)()
         # Dernier datagramme UDP vu par quadruplet : (instant, empreinte).
         # Datagrammes UDP des 100 dernieres microsecondes, pour le filtre des
@@ -613,6 +685,7 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                 # depuis les octets captures : une capture en-tetes-seuls
                 # (pktmon 128 octets, tcpdump -s96) tronque les payloads et
                 # len(tcp.data) mentirait sur toutes les longueurs.
+                longueur_ip_nulle = False
                 try:
                     if isinstance(ip, dpkt.ip.IP):
                         payload_len = ip.len - (ip.hl * 4) - (tcp.off * 4)
@@ -630,8 +703,9 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                 except Exception:
                     payload_len = len(tcp.data) if isinstance(tcp.data, bytes) \
                         else len(bytes(tcp.data))
+                    longueur_ip_nulle = True
                 opts = bytes(tcp.opts)
-                cap.tcp_packets.append(TcpPkt(
+                pkt = TcpPkt(
                     ts=float(ts),
                     src=_ip_str(ip.src),
                     dst=_ip_str(ip.dst),
@@ -651,7 +725,19 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                     payload=(bytes(tcp.data)[:MAX_TCP_PAYLOAD_KEPT]
                              if (tcp.sport == 53 or tcp.dport == 53)
                                 and tcp.data else b""),
-                ))
+                )
+                # En-tete IP de longueur nulle sur le port 53 : la longueur
+                # d'origine de la trame dit ce que la coupe a retire. La charge
+                # gardee plus ces octets, moins ceux des options TCP coupees,
+                # est la vraie charge, quel que soit l'en-tete de lien.
+                if longueur_ip_nulle and longueur_d_origine is not None \
+                        and (tcp.sport == 53 or tcp.dport == 53):
+                    origine = longueur_d_origine(len(buf))
+                    if origine is not None and origine > len(buf):
+                        options_coupees = max(0, tcp.off * 4 - 20 - len(opts))
+                        pkt.payload_len_trame = (payload_len + origine - len(buf)
+                                                 - options_coupees)
+                cap.tcp_packets.append(pkt)
             elif isinstance(data, dpkt.icmp.ICMP):
                 st.icmp += 1
                 # TOUS les types d'ERREUR, pas seulement le type 3. Un ICMP

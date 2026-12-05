@@ -296,7 +296,7 @@ un avec les extras installes, un sur le paquet construit.
 
 ## Statut de validation
 
-- **Valide** : 873 tests automatises, verts sur Linux, Windows et macOS
+- **Valide** : 889 tests automatises, verts sur Linux, Windows et macOS
   (Python 3.11 a 3.13) et sous fuseau decale.
 - **Valide au kernel** : 8 scenarios de panne reproduits par un vrai noyau
   Linux (netem, iptables, vraies sockets — `lab/`), plus la jointure auditd
@@ -424,23 +424,34 @@ imagine ; l'execution reelle decrit celui qui existe.
     quand deux questions partagent un segment : seul le premier echange
     d'une connexion est lu ; en IPv6 avec horodatages, le DNS porte par TCP
     n'est pas lu du tout. Un avertissement compte alors les connexions
-    TCP/53 dont la coupe cache au moins un message DNS entier ; il ne
-    change pas le code de retour. Une coupe qui ne tombe que dans le
-    dernier message d'un sens, son en-tete lu, n'est pas comptee : ce
-    message est lu, et rien ne vient apres. La suite d'un sens apres un
-    segment de plus de 8 192 octets (gros transfert de zone, segments
-    regroupes par GRO ou TSO) ne l'est en general pas non plus : le lecteur
-    ne garde que les 8 192 premiers octets d'un segment, et la capture
-    entiere ne lit pas davantage, sauf si une reemission couvre la suite ;
-    une question dont la reponse vient apres peut alors sortir « pas de
-    reponse », RESEAU, code de retour 1, meme en trames entieres. Il en va
-    de meme apres un paquet que la capture a perdu. L'avertissement rebatit
-    depuis la capture coupee ce que lirait la capture entiere, et ne le peut
-    pas toujours : apres une telle perte, il peut compter la connexion, la
-    coupee ne distinguant pas cette perte d'un trou que seule la coupe a
-    creuse (paquet prive de son en-tete TCP, segment dont l'en-tete IP
-    annonce une longueur nulle) ; et quand la coupe cache un paquet que la
-    capture entiere lit, il peut se taire.
+    TCP/53 dont la coupe cache au moins un message DNS entier ; il ne change
+    pas le code de retour. Une coupe qui ne tombe que dans le dernier
+    message d'un sens, son en-tete lu, n'est pas comptee : ce message est
+    lu, et rien ne vient apres. La suite d'un sens apres un segment de plus
+    de 8 192 octets (gros transfert de zone, segments regroupes par GRO ou
+    TSO) ne l'est en general pas non plus : le lecteur ne garde que les
+    8 192 premiers octets d'un segment, et la capture entiere ne lit pas
+    davantage, sauf si une reemission couvre la suite ; une question dont la
+    reponse vient apres peut alors sortir « pas de reponse », RESEAU,
+    code de retour 1, meme en trames entieres. Il en va de meme apres un
+    paquet que la capture a perdu. L'avertissement rebatit depuis la capture
+    coupee ce que lirait la capture entiere, et ne le peut pas toujours :
+    apres une telle perte, il peut compter la connexion, la coupee ne
+    distinguant pas cette perte d'un trou que seule la coupe a creuse
+    (paquet prive de son en-tete TCP, segment dont l'en-tete IP annonce une
+    longueur nulle quand la capture n'en garde pas la longueur d'origine) ;
+    et quand la coupe cache un paquet que la capture entiere lit, il peut se
+    taire. Un segment dont l'en-tete IP annonce une longueur nulle (envoi
+    LSO ou TSO capture avant sa segmentation : pktmon, donc `capture.ps1`,
+    garde ainsi les envois d'un serveur Windows, verifie sur
+    Windows Server 2025) prend sa longueur, pour cet avertissement, dans la
+    longueur d'origine que la capture garde de chaque trame (pktmon et
+    tcpdump l'ecrivent). Une capture qui ne la garde pas laisse ce segment
+    sans coupe visible, et un sens dont aucun autre segment n'est coupe
+    n'est alors pas compte : des reponses A et AAAA d'un nom, chacune de
+    plus d'un MSS, ainsi capturees a 128 octets, laissent la seconde non lue
+    et sa question « pas de reponse », RESEAU, code de retour 1, sans cet
+    avertissement.
 
   Quand la capture ne garde meme pas les 12 premiers octets (IPv6 a
   `-s 68`), le DNS n'est pas lu du tout : aucune regle DNS ne s'applique

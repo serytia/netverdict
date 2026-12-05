@@ -327,7 +327,10 @@ def messages_tcp_non_lus(segments: Iterable[tuple[int, int, bytes]],
     lu, et rien du tout en IPv6 avec horodatages TCP).
 
     `segments` : (numero de sequence, longueur de charge annoncee par les
-    en-tetes IP et TCP, octets captures), tous les segments de ce sens.
+    en-tetes IP et TCP ou, pour un segment a longueur IP nulle que la
+    capture a coupe, deduite de la longueur d'origine de sa trame
+    (`pcap.TcpPkt.payload_len_trame`), octets captures), tous les segments
+    de ce sens.
     `garde` : ce que le lecteur garde au plus d'un segment
     (`pcap.MAX_TCP_PAYLOAD_KEPT`) ; une charge raccourcie par le lecteur
     lui-meme n'est pas une coupe de la capture.
@@ -342,31 +345,37 @@ def messages_tcp_non_lus(segments: Iterable[tuple[int, int, bytes]],
     `garde`, quand ce segment, prolonge jusqu'au segment suivant, le serait.
     Peut l'etre un segment qui l'annonce, ou qui ne parait pas coupe : un
     en-tete IP de longueur nulle (capture prise avant la segmentation TSO ou
-    LSO) cache sa longueur, et sa charge annoncee devient les octets gardes.
-    L'etendue va alors jusqu'a sa garde et s'arrete : s'il l'est, l'entiere
-    n'en lit que `garde` octets, sauf si une reemission couvre la suite (vue
-    de la coupee, elle prolonge l'etendue ; cachee par la coupe, elle ne la
-    prolonge pas, et la suite n'est pas comptee). Un segment que la coupe
-    montre coupe annonce sa vraie longueur, et le trou qui le suit est
-    franchi, comme les autres (relecture 9) : la coupee ne distingue pas un
-    paquet perdu par la capture, que l'entiere n'a pas non plus, d'un paquet
-    que la coupe a prive de son en-tete TCP ou de la suite d'un segment a
-    longueur IP nulle, que l'entiere lit. S'y arreter taisait ces derniers ;
-    la suite d'un sens apres une perte de la capture est donc comptee, bien
-    que l'entiere ne la lise pas non plus. Ne comptent pas, en general : une
-    coupe qui ne tombe que dans le dernier message, son en-tete lu (ce
-    message est deja marque `capture_truncated`, et rien ne vient apres) ;
-    ce qui suit un retour a zero des numeros ou la garde d'un segment,
-    celle-ci supposee aussi pour un segment qui ne parait pas coupe et dont
-    la longueur est vraie, quand des octets caches par la coupe le suivent
-    et que les deux depassent `garde` octets (l'entiere lit alors ce qui
-    suit, et ce n'est pas compte) ; un message qui annonce moins de 12
+    LSO, comme pktmon sur un serveur Windows) cache sa longueur ; quand
+    l'enregistrement garde une longueur d'origine plus grande que ses
+    octets, l'appelant en deduit la vraie charge, et le segment se montre
+    coupe ; sinon, sa charge annoncee devient les octets gardes. L'etendue
+    va alors jusqu'a sa garde et s'arrete : s'il l'est, l'entiere n'en lit
+    que `garde` octets, sauf si une reemission couvre la suite (vue de la
+    coupee avec sa longueur, elle prolonge l'etendue ; cachee par la coupe,
+    ou a longueur IP nulle sans longueur d'origine, elle ne la prolonge pas,
+    et la suite n'est pas comptee). Un segment que la coupe montre coupe
+    annonce sa vraie longueur, et le trou qui le suit est franchi, comme les
+    autres (relecture 9) : la coupee ne distingue pas un paquet perdu par la
+    capture, que l'entiere n'a pas non plus, d'un paquet que la coupe a
+    prive de son en-tete TCP ou de la suite d'un segment a longueur IP nulle
+    sans longueur d'origine, que l'entiere lit. S'y arreter taisait ces
+    derniers ; la suite d'un sens apres une perte de la capture est donc
+    comptee, bien que l'entiere ne la lise pas non plus. Ne comptent pas, en
+    general : une coupe qui ne tombe que dans le dernier message, son
+    en-tete lu (ce message est deja marque `capture_truncated`, et rien ne
+    vient apres) ; ce qui suit un retour a zero des numeros ou la garde d'un
+    segment, celle-ci supposee aussi pour un segment qui ne parait pas coupe
+    et dont la longueur est vraie, quand des octets caches par la coupe le
+    suivent et que les deux depassent `garde` octets (l'entiere lit alors ce
+    qui suit, et ce n'est pas compte) ; un message qui annonce moins de 12
     octets (la lecture s'y arrete aussi sur une capture entiere). Ces regles
     rebatissent l'entiere depuis la coupee, qui ne montre pas tout : une
-    perte, une reemission ou un paquet que la coupe cache peuvent les
-    tromper dans les deux sens (forme 8 du README). La lecture rejouee ici
-    est celle de `reassemble_stream` puis `parse_dns_over_tcp`, sur les
-    memes octets."""
+    perte, une reemission, un paquet que la coupe cache ou un segment a
+    longueur IP nulle sans longueur d'origine peuvent les tromper dans les
+    deux sens ; un sens dont aucun segment ne se montre coupe n'est jamais
+    compte, meme quand la coupe a raccourci de tels segments (forme 8 du
+    README). La lecture rejouee ici est celle de `reassemble_stream` puis
+    `parse_dns_over_tcp`, sur les memes octets."""
     lisibles = []         # (debut, fin, garde possible) lus par l'entiere, par segment
     coupe = False
     captures = []

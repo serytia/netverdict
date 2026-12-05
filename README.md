@@ -228,7 +228,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 873 automated tests, green on Linux, Windows and macOS
+- **Validated**: 889 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
   Linux kernel (netem, iptables, real sockets — `lab/`), plus the auditd join
@@ -372,8 +372,18 @@ the tool you imagine; real execution describes the one that exists.
     and cannot always: after such a loss, it may count the connection, since
     the cut capture cannot tell that loss from a hole only the cut made (a
     packet stripped of its TCP header, a segment whose IP header announces a
-    zero length); and when the cut hides a packet the full capture reads, it
-    may stay silent.
+    zero length when the capture does not keep its original length); and
+    when the cut hides a packet the full capture reads, it may stay silent.
+    A segment whose IP header announces a zero length (an LSO or TSO send
+    captured before segmentation: pktmon, and so `capture.ps1`, keeps a
+    Windows server's sends that way, verified on Windows Server 2025) takes
+    its length, for this warning, from the original length the capture keeps
+    for each frame (pktmon and tcpdump write it). A capture that does not
+    keep it leaves that segment with no visible cut, and a direction with no
+    other cut segment is then not counted: the A and AAAA answers of a name,
+    each longer than one MSS, captured that way at 128 bytes, leave the
+    second unread and its query "no answer", NETWORK, exit code 1, without
+    this warning.
 
   When the capture does not even keep the first 12 bytes (IPv6 at
   `-s 68`), DNS is not read at all: no DNS rule applies (SERVFAIL,

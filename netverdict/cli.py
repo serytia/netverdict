@@ -88,8 +88,14 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     for fl in flows:
         if fl.sport != 53:
             continue
+        # La charge annoncee d'un segment a longueur IP nulle que la capture a
+        # coupe vient de la longueur d'origine de sa trame (`payload_len_trame`) :
+        # sans elle, il ne paraissait pas coupe (relecture 11, pktmon).
         if any(messages_tcp_non_lus(
-                [(op.pkt.seq, op.pkt.payload_len, op.pkt.payload)
+                [(op.pkt.seq,
+                  op.pkt.payload_len if op.pkt.payload_len_trame is None
+                  else op.pkt.payload_len_trame,
+                  op.pkt.payload)
                  for op in fl.pkts if op.from_client is du_client],
                 MAX_TCP_PAYLOAD_KEPT) for du_client in (True, False)):
             dns_tcp_coupees += 1
