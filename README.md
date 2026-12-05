@@ -186,7 +186,7 @@ In other words: truncation removes large transfers, not short secrets — and
 cleartext authentication protocols are precisely short. Treat a bundle as
 sensitive data: review it before sharing it, and reserve the full-packet
 options of the capture scripts (`capture.ps1 -FullPackets` on Windows,
-`capture.sh -s 0` on Linux) for when they are necessary and deliberate.
+`capture.sh -s 65535` on Linux) for when they are necessary and deliberate.
 
 `--explain` never sends the pcap. It does send the JSON report, and that
 report contains more than verdicts: IP addresses, ports, resolved DNS names,
@@ -228,7 +228,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 821 automated tests, green on Linux, Windows and macOS
+- **Validated**: 854 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
   Linux kernel (netem, iptables, real sockets — `lab/`), plus the auditd join
@@ -344,7 +344,8 @@ the tool you imagine; real execution describes the one that exists.
   - a TCP retry after a truncated answer (TC) that goes over a TCP/53
     connection opened more than one second earlier, when the capture keeps
     less than 12 bytes of the DNS message carried by TCP: the retry is not
-    seen, and the verdict blames "no TCP retry", NETWORK, exit code 1;
+    seen, and the verdict blames "no TCP retry", NETWORK, exit code 1, with
+    the warning about cut TCP/53 connections (see the next shape);
   - a TCP/53 connection carrying several exchanges in a row, one segment of
     which is cut: reading that direction of the stream stops at the cut.
     If it is an answer, the queries whose answer comes after it come out
@@ -356,8 +357,11 @@ the tool you imagine; real execution describes the one that exists.
     longer than 4 characters over IPv4 (16 without TCP timestamps), and
     whatever the name over IPv6 without timestamps or when two queries
     share a segment: only the first exchange of a connection is read; over
-    IPv6 with timestamps, DNS carried by TCP is not read at all, with no
-    warning.
+    IPv6 with timestamps, DNS carried by TCP is not read at all. A warning
+    then counts the TCP/53 connections where the cut hides at least one
+    whole DNS message; it does not change the exit code. A cut that only
+    falls in the last message of a direction, its header read, is not
+    counted: that message is read, and nothing comes after it.
 
   When the capture does not even keep the first 12 bytes (IPv6 at
   `-s 68`), DNS is not read at all: no DNS rule applies (SERVFAIL,

@@ -13,14 +13,15 @@ from .i18n import LANGS, resolve_lang, t
 
 
 def cmd_analyze(args: argparse.Namespace) -> int:
-    from .pcap import read_capture
+    from .pcap import MAX_TCP_PAYLOAD_KEPT, read_capture
     from .flows import build_flows
     from .signals import compute_signals
     from .rules.engine import (load_rules, load_dns_rules, load_udp_rules,
                                evaluate, evaluate_dns, evaluate_udp, RuleError)
     from .report import render_console, to_json
     from .dns import (MDNS_PORT, build_resolutions, compute_dns_signals,
-                      link_flows, parse_dns_over_tcp, reassemble_stream)
+                      link_flows, messages_tcp_non_lus, parse_dns_over_tcp,
+                      reassemble_stream)
     from .udp import build_udp_conversations, compute_udp_signals
     from .hostsnap import HostSnapshot
 
@@ -78,9 +79,20 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     # dans la meme liste. Une reponse tronquee puis rejouee en TCP forme ainsi
     # UNE resolution, et son aboutissement est visible au lieu d'etre suppose.
     msgs = list(cap.dns_msgs)
+    # Connexions TCP/53 dont la coupe de la capture cache au moins un message
+    # DNS entier. Sans ce compte, la lecture s'arretait a la coupe en
+    # silence : au snaplen par defaut de capture.sh, les echanges suivants
+    # d'une connexion n'etaient pas lus, leurs pannes non plus, et une
+    # question repondue apres la coupe sortait « pas de reponse ».
+    dns_tcp_coupees = 0
     for fl in flows:
         if fl.sport != 53:
             continue
+        if any(messages_tcp_non_lus(
+                [(op.pkt.seq, op.pkt.payload_len, op.pkt.payload)
+                 for op in fl.pkts if op.from_client is du_client],
+                MAX_TCP_PAYLOAD_KEPT) for du_client in (True, False)):
+            dns_tcp_coupees += 1
         for du_client in (True, False):
             segs = [(op.pkt.seq, op.pkt.payload) for op in fl.pkts
                     if op.from_client is du_client and op.pkt.payload]
@@ -270,7 +282,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         rapport_json = to_json(cap, verdicts, snapshot, timeline, lang,
                                dns_verdicts=dns_verdicts, dns_links=dns_links,
                                udp_verdicts=udp_verdicts,
-                               dns_orphelines=len(dns_orphelines))
+                               dns_orphelines=len(dns_orphelines),
+                               dns_tcp_coupees=dns_tcp_coupees)
     if args.json:
         print(rapport_json)
     else:
@@ -278,7 +291,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                        timeline=timeline, lang=lang,
                        dns_verdicts=dns_verdicts, dns_links=dns_links,
                        udp_verdicts=udp_verdicts,
-                       dns_orphelines=len(dns_orphelines))
+                       dns_orphelines=len(dns_orphelines),
+                       dns_tcp_coupees=dns_tcp_coupees)
 
     if args.explain:
         from .explain import explain, ExplainUnavailable

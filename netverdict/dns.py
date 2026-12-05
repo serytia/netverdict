@@ -317,6 +317,56 @@ def parse_dns_over_tcp(ts: float, src: str, dst: str, sport: int, dport: int,
     return out
 
 
+def messages_tcp_non_lus(segments: Iterable[tuple[int, int, bytes]],
+                         garde: int) -> bool:
+    """Vrai quand la capture a coupe un segment d'un sens d'un flux TCP/53 et
+    qu'a cause de cette coupe, au moins un message DNS de ce sens n'a meme
+    pas son en-tete lu : sa question, sa reponse ou sa panne n'entrent pas
+    dans le rapport, et rien ne le disait (revue du 04/12/2026 : au snaplen
+    par defaut de capture.sh, seul le premier echange d'une connexion etait
+    lu, et rien du tout en IPv6 avec horodatages TCP).
+
+    `segments` : (numero de sequence, longueur de charge annoncee par les
+    en-tetes IP et TCP, octets captures), tous les segments de ce sens.
+    `garde` : ce que le lecteur garde au plus d'un segment
+    (`pcap.MAX_TCP_PAYLOAD_KEPT`) ; une charge raccourcie par le lecteur
+    lui-meme n'est pas une coupe de la capture.
+
+    Ne comptent pas : une coupe qui ne tombe que dans le dernier message,
+    son en-tete lu (ce message est deja marque `capture_truncated`, et rien
+    ne vient apres) ; un trou sans aucun segment coupe (paquet perdu par la
+    capture : ce n'est pas le snaplen) ; un message qui annonce moins de 12
+    octets (la lecture s'y arrete aussi sur une capture entiere : ce qui suit
+    n'est pas perdu par la coupe). La lecture rejouee ici est celle de
+    `reassemble_stream` puis `parse_dns_over_tcp`, sur les memes octets."""
+    debut = fin = None    # etendue annoncee du flux, en numeros de sequence
+    coupe = False
+    captures = []
+    for seq, annonce, octets in segments:
+        if annonce <= 0:
+            continue
+        debut = seq if debut is None else min(debut, seq)
+        fin = seq + annonce if fin is None else max(fin, seq + annonce)
+        if len(octets) < min(annonce, garde):
+            coupe = True
+        if octets:
+            captures.append((seq, octets))
+    if not coupe:
+        return False
+    if not captures or min(seq for seq, _ in captures) != debut:
+        return True       # le debut du flux n'a laisse aucun octet
+    flux, _complet = reassemble_stream(captures)
+    pos = fin_lue = 0
+    while pos + 2 <= len(flux):
+        (taille,) = struct.unpack_from("!H", flux, pos)
+        if taille < _HDR_LEN:
+            return False  # message invalide : la lecture s'arrete la, coupe ou pas
+        if pos + 2 + _HDR_LEN > len(flux):
+            break         # en-tete coupe : parse_dns_over_tcp s'arrete la
+        fin_lue = pos = pos + 2 + taille
+    return fin - debut > fin_lue
+
+
 @dataclass
 class DnsResolution:
     """Toutes les tentatives d'un client pour resoudre UN nom, et l'issue."""

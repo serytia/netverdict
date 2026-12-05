@@ -1,0 +1,365 @@
+"""DNS porte par TCP coupe par la capture : le dire (revue du 04/12/2026).
+
+Au snaplen par defaut de capture.sh (`-s 96`), la lecture d'un sens d'un flux
+TCP/53 s'arrete au premier segment coupe : les echanges suivants d'une
+connexion ne sont pas lus, leurs pannes non plus, et en IPv6 avec horodatages
+TCP rien n'est lu du tout. C'est la forme 8 des limites du README ; la forme
+7 (repli TCP dont le message garde moins de 12 octets) en est un cas. Rien ne
+le disait : le rapport compte maintenant les connexions TCP/53 dont la coupe
+cache au moins un message DNS entier, sans compter celles ou la coupe ne
+tombe que dans le dernier message, son en-tete lu (le repli TCP ordinaire).
+
+Chaque capture est lue en entier puis coupee, comme tcpdump -s.
+"""
+import json
+import socket
+import struct
+
+import dpkt
+import pytest
+from dpkt.tcp import TH_ACK, TH_FIN, TH_PUSH, TH_SYN
+
+from make_fixtures import CLIENT, _tcp
+from netverdict.cli import main
+from netverdict.dns import messages_tcp_non_lus
+
+PA = TH_PUSH | TH_ACK
+RESOLVEUR = "10.0.0.53"
+C6, S6 = "2001:db8::42", "2001:db8::53"
+GARDE = 8192
+LINKTYPE_ETHERNET, LINKTYPE_SLL2 = 1, 276
+
+
+# ------------------------------------------------------------------ fabriques
+def _nom(n):
+    """Un nom DNS valide de n caracteres exactement (n >= 6)."""
+    return "x" * (n - 5) + ".test"
+
+
+def _dns(txid, nom, reponse=False, rcode=0, adresse=None, qtype=1):
+    q = b"".join(bytes([len(x)]) + x.encode() for x in nom.split("."))
+    q += b"\x00" + struct.pack(">HH", qtype, 1)
+    drapeaux = (0x8180 | rcode) if reponse else 0x0100
+    an = 1 if (reponse and adresse) else 0
+    corps = struct.pack(">HHHHHH", txid, drapeaux, 1, an, 0, 0) + q
+    if an:
+        corps += (b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4)
+                  + socket.inet_aton(adresse))
+    return corps
+
+
+def _tcp_dns(*messages):
+    """Charge TCP/53 : chaque message precede de sa longueur (RFC 1035 4.2.2)."""
+    return b"".join(struct.pack(">H", len(m)) + m for m in messages)
+
+
+def _connexion4(echanges, cport=55000, fin_a=None):
+    """Une connexion TCP/53 IPv4 (Ethernet, sans option TCP) qui porte les
+    `echanges` a la suite : (charge du client en un seul segment, [reponses]),
+    en octets TCP deja prefixes. `fin_a` : fermeture a cet instant (s)."""
+    c, s = 1000, 5000
+    trames = [_tcp(0.000, CLIENT, RESOLVEUR, cport, 53, TH_SYN, seq=c),
+              _tcp(0.001, RESOLVEUR, CLIENT, 53, cport, TH_SYN | TH_ACK, seq=s, ack=c + 1),
+              _tcp(0.002, CLIENT, RESOLVEUR, cport, 53, TH_ACK, seq=c + 1, ack=s + 1)]
+    c, s, t = c + 1, s + 1, 0.010
+    for question, reponses in echanges:
+        trames.append(_tcp(t, CLIENT, RESOLVEUR, cport, 53, PA, seq=c, ack=s,
+                           payload=question))
+        c += len(question)
+        for i, reponse in enumerate(reponses):
+            trames.append(_tcp(t + 0.004 + i * 0.0001, RESOLVEUR, CLIENT, 53, cport,
+                               PA, seq=s, ack=c, payload=reponse))
+            s += len(reponse)
+        trames.append(_tcp(t + 0.005, CLIENT, RESOLVEUR, cport, 53, TH_ACK, seq=c, ack=s))
+        t += 0.100
+    if fin_a is not None:
+        trames += [_tcp(fin_a, CLIENT, RESOLVEUR, cport, 53, TH_FIN | TH_ACK, seq=c, ack=s),
+                   _tcp(fin_a + 0.001, RESOLVEUR, CLIENT, 53, cport, TH_FIN | TH_ACK,
+                        seq=s, ack=c + 1),
+                   _tcp(fin_a + 0.002, CLIENT, RESOLVEUR, cport, 53, TH_ACK,
+                        seq=c + 1, ack=s + 1)]
+    return trames
+
+
+def _horodatages(val):
+    return b"\x01\x01\x08\x0a" + struct.pack(">II", val, 1)
+
+
+def _tcp6_sll2(ts, du_client, flags, seq, ack, charge=b"", cport=55600):
+    """Segment IPv6 avec horodatages TCP, sous l'en-tete de `tcpdump -i any`
+    (LINUX_SLL2) : 20 + 40 + 32 = 92 octets d'en-tetes, il reste 4 octets de
+    charge a `-s 96`."""
+    opts = _horodatages(int(ts * 1000) + 1)
+    seg = dpkt.tcp.TCP(sport=cport if du_client else 53, dport=53 if du_client else cport,
+                       flags=flags, seq=seq, ack=ack, win=65535)
+    seg.opts = opts
+    seg.off = (20 + len(opts)) // 4
+    seg.data = charge
+    src, dst = (C6, S6) if du_client else (S6, C6)
+    ip = dpkt.ip6.IP6(src=socket.inet_pton(socket.AF_INET6, src),
+                      dst=socket.inet_pton(socket.AF_INET6, dst),
+                      nxt=dpkt.ip.IP_PROTO_TCP, hlim=64,
+                      plen=20 + len(opts) + len(charge))
+    ip.data = seg
+    sll2 = struct.pack(">HHIHBB8s", dpkt.ethernet.ETH_TYPE_IP6, 0, 2, 1, 0, 6,
+                       b"\x02" * 6 + b"\x00\x00")
+    return (ts, sll2 + bytes(ip))
+
+
+def _ecrit(tmp_path, nom, trames, snaplen=None, linktype=LINKTYPE_ETHERNET):
+    """pcap ecrit a la main : chaque trame coupee a `snaplen`, comme tcpdump -s."""
+    chemin = tmp_path / f"{nom}.pcap"
+    snaplen = snaplen or 262144
+    with open(chemin, "wb") as f:
+        f.write(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, snaplen, linktype))
+        for ts, buf in sorted(trames, key=lambda p: p[0]):
+            sec = int(ts)
+            pris = buf[:snaplen]
+            f.write(struct.pack("<IIII", sec, int(round((ts - sec) * 1e6)),
+                                len(pris), len(buf)) + pris)
+    return chemin
+
+
+def _json(capsys, chemin):
+    capsys.readouterr()
+    code = main(["analyze", str(chemin), "--json"])
+    return code, json.loads(capsys.readouterr().out)
+
+
+def _regles(d):
+    return sorted(m["rule"] for e in d["dns"] for m in e["matches"])
+
+
+def _lue(capsys, tmp_path, nom, trames, linktype=LINKTYPE_ETHERNET):
+    """(code, regles DNS, connexions TCP/53 dites coupees), en entier puis a 96."""
+    vus = []
+    for suffixe, snaplen in (("", None), ("96", 96)):
+        code, d = _json(capsys, _ecrit(tmp_path, nom + suffixe, trames, snaplen, linktype))
+        vus.append((code, _regles(d), d["stats"]["dns_tcp_cut"]))
+    return vus
+
+
+# ------------------------------------------------------------- la fonction
+M1 = _tcp_dns(_dns(0x1001, _nom(30)))          # 50 octets : coupe a 42
+M2 = _tcp_dns(_dns(0x1002, _nom(30)))
+M3 = _tcp_dns(_dns(0x1003, _nom(30)))
+
+
+@pytest.mark.parametrize("nom, segments, attendu", [
+    # Rien de coupe : la lecture est entiere.
+    ("entier", [(1000, 50, M1), (1050, 50, M2)], False),
+    # Coupe dans le seul message, en-tete lu : il est deja marque coupe, et
+    # rien ne vient apres. C'est le repli TCP ordinaire : pas d'alerte de plus.
+    ("dernier_message_en_tete_lu", [(1000, 50, M1[:42])], False),
+    # Moins que la longueur et l'en-tete : le message n'est pas lu du tout.
+    ("en_tete_coupe", [(1000, 50, M1[:4])], True),
+    # Le premier segment coupe arrete la lecture : le second n'est pas lu.
+    ("echange_suivant", [(1000, 50, M1[:42]), (1050, 50, M2[:42])], True),
+    # Deux messages dans le meme segment, coupe apres le premier en-tete.
+    ("deux_messages_un_segment", [(1000, 100, (M1 + M2)[:42])], True),
+    # Le premier segment n'a laisse aucun octet : le debut du flux manque.
+    ("debut_sans_octet", [(1000, 50, b""), (1050, 50, M2[:42])], True),
+    # Un trou sans segment coupe : paquet perdu par la capture, pas le snaplen.
+    ("trou_sans_coupe", [(1000, 50, M1), (1100, 50, M3)], False),
+    # Copie entiere d'abord, copie coupee ensuite au meme numero : la lecture
+    # garde la premiere, rien n'est cache.
+    ("doublon_coupe_apres_l_entier", [(1000, 50, M1), (1000, 50, M1[:42])], False),
+    # Segments sans charge (ACK seuls) : rien a lire.
+    ("sans_charge", [(1000, 0, b""), (1000, 0, b"")], False),
+    # Charge raccourcie par le lecteur lui-meme (GARDE), pas par la capture :
+    # le second message du segment n'est pas lu, mais un snaplen plus grand
+    # n'y changerait rien. Pas d'avertissement.
+    ("garde_du_lecteur", [(1000, 9000, (struct.pack(">H", 8188) + b"\x00" * 8188
+                                        + struct.pack(">H", 808) + b"\x00" * 808)[:GARDE])],
+     False),
+    # Un message qui annonce moins de 12 octets arrete la lecture meme sur la
+    # capture entiere : les deux messages qui le suivent (le second coupe) ne
+    # sont pas perdus par la coupe.
+    ("message_invalide_avant_la_coupe", [(1000, 107, (struct.pack(">H", 5) + b"\x00" * 5
+                                                      + M2 + M3)[:42])],
+     False),
+    # Debut du flux sans octet, et ce qui suit commence au milieu d'un
+    # message : sa « longueur » ne veut rien dire, le debut manque quand meme.
+    ("debut_sans_octet_longueur_absurde", [(1000, 50, b""),
+                                           (1050, 50, b"\x7f\xff" + b"\x00" * 40)],
+     True),
+    # Retransmission listee en dernier : la fin du flux est le plus loin
+    # annonce, pas le dernier segment de la liste.
+    ("retransmission_en_fin", [(1000, 50, M1[:42]), (1050, 50, M2[:42]), (1000, 50, M1[:42])],
+     True),
+    # Segments dans le desordre, coupe dans le dernier message seulement : le
+    # debut du flux est le plus petit numero, pas le premier segment liste.
+    ("desordre_coupe_dans_le_dernier", [(1050, 50, M2), (1000, 50, M1), (1100, 50, M3[:42])],
+     False),
+])
+def test_messages_tcp_non_lus(nom, segments, attendu):
+    assert messages_tcp_non_lus(segments, GARDE) is attendu, nom
+
+
+# ---------------------------------------------------------- de bout en bout
+def test_deux_echanges_dont_le_second_en_panne(tmp_path, capsys):
+    # Forme 8 : la question du premier echange est coupee, celle du second
+    # n'est pas lue, et son SERVFAIL est perdu. Le code de retour reste faux
+    # (0 la ou la capture entiere rend 1), mais le rapport le dit.
+    n1, n2 = _nom(30), _nom(31)
+    trames = _connexion4([
+        (_tcp_dns(_dns(0x2001, n1)), [_tcp_dns(_dns(0x2001, n1, True, 0, "10.1.2.3"))]),
+        (_tcp_dns(_dns(0x2002, n2)), [_tcp_dns(_dns(0x2002, n2, True, 2))]),
+    ])
+    entier, coupe = _lue(capsys, tmp_path, "deux_echanges", trames)
+    assert entier == (1, ["dns-clean", "dns-servfail"], 0)
+    assert coupe == (0, ["dns-clean"], 1)
+
+
+def test_un_seul_echange_coupe_n_alerte_pas(tmp_path, capsys):
+    # Le repli TCP ordinaire : une question, une reponse, toutes deux coupees
+    # apres leur en-tete. Tout ce qui compte est lu : pas d'avertissement.
+    n = _nom(30)
+    trames = _connexion4([
+        (_tcp_dns(_dns(0x3001, n)), [_tcp_dns(_dns(0x3001, n, True, 2))]),
+    ])
+    entier, coupe = _lue(capsys, tmp_path, "un_echange", trames)
+    assert entier == coupe == (1, ["dns-servfail"], 0)
+
+
+def test_noms_courts_rien_de_coupe(tmp_path, capsys):
+    # Deux echanges dont aucun segment ne depasse les 42 octets gardes a
+    # `-s 96` en Ethernet IPv4 : tout est lu, rien n'est dit.
+    n1, n2 = _nom(6), "y.test"
+    trames = _connexion4([
+        (_tcp_dns(_dns(0x4001, n1)), [_tcp_dns(_dns(0x4001, n1, True, 0, "10.1.2.3"))]),
+        (_tcp_dns(_dns(0x4002, n2)), [_tcp_dns(_dns(0x4002, n2, True, 2))]),
+    ])
+    entier, coupe = _lue(capsys, tmp_path, "noms_courts", trames)
+    assert entier == coupe == (1, ["dns-clean", "dns-servfail"], 0)
+
+
+def test_deux_connexions_comptees_une_a_une(tmp_path, capsys):
+    # L'avertissement compte des connexions, pas un drapeau : deux connexions
+    # coupees, deux.
+    n1, n2 = _nom(30), _nom(31)
+    echanges = [
+        (_tcp_dns(_dns(0x9001, n1)), [_tcp_dns(_dns(0x9001, n1, True, 0, "10.1.2.3"))]),
+        (_tcp_dns(_dns(0x9002, n2)), [_tcp_dns(_dns(0x9002, n2, True, 2))]),
+    ]
+    trames = _connexion4(echanges, cport=55001) + _connexion4(echanges, cport=55002)
+    entier, coupe = _lue(capsys, tmp_path, "deux_connexions", trames)
+    assert (entier[2], coupe[2]) == (0, 2)
+
+
+def test_seul_le_sens_serveur_est_coupe(tmp_path, capsys):
+    # Questions courtes (30 octets, entieres a `-s 96`), premiere reponse
+    # longue (46 octets, coupee apres son en-tete) : la seconde reponse n'est
+    # pas lue : la connexion fermee 6 s plus tard, sa question sort « le
+    # serveur DNS ne repond pas » au lieu du SERVFAIL (forme 8). Seul le sens
+    # serveur cache un message : l'avertissement doit lire les deux sens.
+    n1, n2 = _nom(10), "z" * 5 + ".test"
+    trames = _connexion4([
+        (_tcp_dns(_dns(0x8001, n1)), [_tcp_dns(_dns(0x8001, n1, True, 0, "10.1.2.3"))]),
+        (_tcp_dns(_dns(0x8002, n2)), [_tcp_dns(_dns(0x8002, n2, True, 2))]),
+    ], fin_a=6.0)
+    entier, coupe = _lue(capsys, tmp_path, "sens_serveur", trames)
+    assert entier == (1, ["dns-clean", "dns-servfail"], 0)
+    assert coupe == (1, ["dns-clean", "dns-no-answer"], 1)
+
+
+def test_seul_le_sens_client_est_coupe(tmp_path, capsys):
+    # A et AAAA dans un segment (60 octets, coupe a 42 : la seconde question
+    # n'a que 10 octets d'en-tete) ; le serveur ne repond qu'a A, sa reponse
+    # coupee apres son en-tete. Capture entiere : AAAA sans reponse. Coupee :
+    # AAAA n'existe pas, la panne est perdue, et seul le sens client le sait.
+    n = _nom(10)
+    trames = _connexion4([
+        (_tcp_dns(_dns(0xA001, n), _dns(0xA002, n, qtype=28)),
+         [_tcp_dns(_dns(0xA001, n, True, 0, "10.1.2.3"))]),
+    ], fin_a=6.0)
+    entier, coupe = _lue(capsys, tmp_path, "sens_client", trames)
+    assert entier[2] == 0 and coupe[2] == 1
+    assert "dns-no-answer" in entier[1] and "dns-no-answer" not in coupe[1]
+
+
+def test_a_et_aaaa_dans_le_meme_segment(tmp_path, capsys):
+    # Les deux questions partent dans un seul segment ; la coupe passe apres
+    # l'en-tete de la premiere : la seconde n'est pas lue.
+    n = _nom(10)
+    q = _tcp_dns(_dns(0x5001, n), _dns(0x5002, n, qtype=28))
+    trames = _connexion4([
+        (q, [_tcp_dns(_dns(0x5001, n, True, 0, "10.1.2.3")),
+             _tcp_dns(_dns(0x5002, n, True, 2, qtype=28))]),
+    ])
+    entier, coupe = _lue(capsys, tmp_path, "a_aaaa_un_segment", trames)
+    assert entier[2] == 0 and coupe[2] == 1
+    assert "dns-servfail" in entier[1]
+
+
+def test_ipv6_avec_horodatages_rien_n_est_lu(tmp_path, capsys):
+    # Sous `tcpdump -i any -s 96`, un segment IPv6 avec horodatages ne garde
+    # que 4 octets de charge : ni la question ni la reponse ne sont lues, et
+    # avant ce correctif le rapport n'en disait rien.
+    n = _nom(10)
+    q = _tcp_dns(_dns(0x6001, n))
+    r = _tcp_dns(_dns(0x6001, n, True, 2))
+    c, s = 1000, 5000
+    trames = [_tcp6_sll2(0.000, True, TH_SYN, c, 0),
+              _tcp6_sll2(0.001, False, TH_SYN | TH_ACK, s, c + 1),
+              _tcp6_sll2(0.002, True, TH_ACK, c + 1, s + 1),
+              _tcp6_sll2(0.010, True, PA, c + 1, s + 1, q),
+              _tcp6_sll2(0.014, False, PA, s + 1, c + 1 + len(q), r),
+              _tcp6_sll2(0.015, True, TH_ACK, c + 1 + len(q), s + 1 + len(r))]
+    entier, coupe = _lue(capsys, tmp_path, "ipv6_ts", trames, LINKTYPE_SLL2)
+    assert entier == (1, ["dns-servfail"], 0)
+    assert coupe == (0, [], 1)
+
+
+def _tcp6_hbh(ts, du_client, flags, seq, ack, charge=b"", cport=55700):
+    """Segment IPv6 (Ethernet) derriere un hop-by-hop de 8 octets, horodatages TCP."""
+    src, dst = (C6, S6) if du_client else (S6, C6)
+    sport, dport = (cport, 53) if du_client else (53, cport)
+    opts = _horodatages(int(ts * 1000) + 1)
+    l4 = struct.pack(">HHIIBBHHH", sport, dport, seq, ack, ((20 + len(opts)) // 4) << 4,
+                     flags, 65535, 0, 0) + opts + charge
+    hbh = struct.pack(">BB", 6, 0) + b"\x01\x04\x00\x00\x00\x00"
+    ip = (struct.pack(">IHBB", 0x60000000, len(hbh) + len(l4), 0, 64)
+          + socket.inet_pton(socket.AF_INET6, src) + socket.inet_pton(socket.AF_INET6, dst)
+          + hbh + l4)
+    return (ts, b"\x02\x00\x00\x00\x00\x53\x02\x00\x00\x00\x00\x42\x86\xdd" + ip)
+
+
+def test_en_tete_hop_by_hop_n_est_pas_une_coupe(tmp_path, capsys):
+    # `plen` compte l'en-tete d'extension : sans le retirer, chaque segment se
+    # lisait 8 octets plus long que ses octets, et la capture ENTIERE sortait
+    # « le snaplen a coupe un segment ».
+    n = _nom(10)
+    q = _tcp_dns(_dns(0xB001, n))
+    r = _tcp_dns(_dns(0xB001, n, True, 2))
+    c, s = 1000, 5000
+    trames = [_tcp6_hbh(0.000, True, TH_SYN, c, 0),
+              _tcp6_hbh(0.001, False, TH_SYN | TH_ACK, s, c + 1),
+              _tcp6_hbh(0.002, True, TH_ACK, c + 1, s + 1),
+              _tcp6_hbh(0.010, True, PA, c + 1, s + 1, q),
+              _tcp6_hbh(0.014, False, PA, s + 1, c + 1 + len(q), r),
+              _tcp6_hbh(0.015, True, TH_ACK, c + 1 + len(q), s + 1 + len(r))]
+    for suffixe, snaplen in (("", None), ("256", 256)):
+        code, d = _json(capsys, _ecrit(tmp_path, "hbh" + suffixe, trames, snaplen))
+        assert (code, _regles(d), d["stats"]["dns_tcp_cut"]) == (1, ["dns-servfail"], 0)
+
+
+@pytest.mark.parametrize("lang, phrase", [
+    ("fr", "connexion(s) TCP/53, le snaplen a coupe un segment"),
+    ("en", "TCP/53 connection(s), the snaplen cut a segment"),
+])
+def test_la_console_le_dit_dans_les_deux_langues(tmp_path, capsys, lang, phrase):
+    n1, n2 = _nom(30), _nom(31)
+    trames = _connexion4([
+        (_tcp_dns(_dns(0x7001, n1)), [_tcp_dns(_dns(0x7001, n1, True, 0, "10.1.2.3"))]),
+        (_tcp_dns(_dns(0x7002, n2)), [_tcp_dns(_dns(0x7002, n2, True, 2))]),
+    ])
+    lus = []
+    for suffixe, snaplen in (("", None), ("96", 96)):
+        capsys.readouterr()
+        main(["analyze", str(_ecrit(tmp_path, f"console_{lang}{suffixe}", trames, snaplen)),
+              "--lang", lang])
+        lus.append(" ".join(capsys.readouterr().out.split()))
+    entier, coupe = lus
+    assert phrase not in entier
+    assert "1 " + phrase in coupe

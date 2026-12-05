@@ -186,8 +186,8 @@ Autrement dit : la troncature elimine les gros transferts, pas les secrets
 courts — et les protocoles d'authentification en clair sont precisement courts.
 Traiter un bundle comme une donnee sensible : le relire avant de le transmettre,
 et ne recourir aux options « paquets entiers » des scripts de capture
-(`capture.ps1 -FullPackets` sous Windows, `capture.sh -s 0` sous Linux) que
-lorsque c'est necessaire et assume.
+(`capture.ps1 -FullPackets` sous Windows, `capture.sh -s 65535` sous Linux)
+que lorsque c'est necessaire et assume.
 
 L'option `--explain` n'envoie jamais le pcap. Elle envoie en revanche le
 rapport JSON, et celui-ci contient plus que des verdicts : adresses IP, ports,
@@ -296,7 +296,7 @@ un avec les extras installes, un sur le paquet construit.
 
 ## Statut de validation
 
-- **Valide** : 821 tests automatises, verts sur Linux, Windows et macOS
+- **Valide** : 854 tests automatises, verts sur Linux, Windows et macOS
   (Python 3.11 a 3.13) et sous fuseau decale.
 - **Valide au kernel** : 8 scenarios de panne reproduits par un vrai noyau
   Linux (netem, iptables, vraies sockets — `lab/`), plus la jointure auditd
@@ -409,7 +409,8 @@ imagine ; l'execution reelle decrit celui qui existe.
     connexion TCP/53 ouverte plus d'une seconde avant, quand la capture
     garde moins de 12 octets du message DNS porte par TCP : le repli n'est
     pas vu, et le verdict accuse « pas de repli TCP », RESEAU, code de
-    retour 1 ;
+    retour 1, avec l'avertissement des connexions TCP/53 coupees (voir la
+    forme suivante) ;
   - une connexion TCP/53 qui porte plusieurs echanges a la suite, dont un
     segment est coupe : la lecture de ce sens du flux s'arrete a la coupe.
     Si c'est une reponse, les questions dont la reponse vient apres sortent
@@ -422,7 +423,11 @@ imagine ; l'execution reelle decrit celui qui existe.
     horodatages TCP), et quel que soit le nom en IPv6 sans horodatages ou
     quand deux questions partagent un segment : seul le premier echange
     d'une connexion est lu ; en IPv6 avec horodatages, le DNS porte par TCP
-    n'est pas lu du tout, sans avertissement.
+    n'est pas lu du tout. Un avertissement compte alors les connexions
+    TCP/53 dont la coupe cache au moins un message DNS entier ; il ne
+    change pas le code de retour. Une coupe qui ne tombe que dans le
+    dernier message d'un sens, son en-tete lu, n'est pas comptee : ce
+    message est lu, et rien ne vient apres.
 
   Quand la capture ne garde meme pas les 12 premiers octets (IPv6 a
   `-s 68`), le DNS n'est pas lu du tout : aucune regle DNS ne s'applique
