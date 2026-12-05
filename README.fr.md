@@ -296,7 +296,7 @@ un avec les extras installes, un sur le paquet construit.
 
 ## Statut de validation
 
-- **Valide** : 864 tests automatises, verts sur Linux, Windows et macOS
+- **Valide** : 867 tests automatises, verts sur Linux, Windows et macOS
   (Python 3.11 a 3.13) et sous fuseau decale.
 - **Valide au kernel** : 8 scenarios de panne reproduits par un vrai noyau
   Linux (netem, iptables, vraies sockets — `lab/`), plus la jointure auditd
@@ -427,13 +427,17 @@ imagine ; l'execution reelle decrit celui qui existe.
     TCP/53 dont la coupe cache au moins un message DNS entier ; il ne
     change pas le code de retour. Une coupe qui ne tombe que dans le
     dernier message d'un sens, son en-tete lu, n'est pas comptee : ce
-    message est lu, et rien ne vient apres. Ce que la capture entiere ne
-    lit pas davantage ne l'est pas non plus : la suite d'un sens apres un
-    paquet que la capture a perdu, ou apres un segment de plus de 8 192
-    octets (gros transfert de zone, segments regroupes par GRO ou TSO),
-    dont le lecteur ne garde que les 8 192 premiers octets ; une question
-    dont la reponse vient apres peut alors sortir « pas de reponse »,
-    RESEAU, code de retour 1, meme en trames entieres.
+    message est lu, et rien ne vient apres. La suite d'un sens apres un
+    segment de plus de 8 192 octets (gros transfert de zone, segments
+    regroupes par GRO ou TSO) ne l'est pas non plus : le lecteur ne garde
+    que les 8 192 premiers octets d'un segment, et la capture entiere ne
+    lit pas davantage ; une question dont la reponse vient apres peut alors
+    sortir « pas de reponse », RESEAU, code de retour 1, meme en trames
+    entieres. Il en va de meme apres un paquet que la capture a perdu, mais
+    l'avertissement compte alors la connexion si un segment de ce sens est
+    coupe : la capture coupee ne distingue pas cette perte d'un trou que
+    seule la coupe a creuse (paquet prive de son en-tete TCP, segment dont
+    l'en-tete IP annonce une longueur nulle).
 
   Quand la capture ne garde meme pas les 12 premiers octets (IPv6 a
   `-s 68`), le DNS n'est pas lu du tout : aucune regle DNS ne s'applique

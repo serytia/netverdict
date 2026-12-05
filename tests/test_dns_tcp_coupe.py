@@ -9,8 +9,10 @@ le disait : le rapport compte maintenant les connexions TCP/53 dont la coupe
 cache au moins un message DNS entier, sans compter celles ou la coupe ne
 tombe que dans le dernier message, son en-tete lu (le repli TCP ordinaire).
 La reference est ce que lirait la capture entiere (relecture 8) : ce qu'elle
-ne lit pas non plus (apres un trou, au-dela de la garde du lecteur) n'est pas
-compte.
+ne lit pas non plus (au-dela de la garde du lecteur, apres un retour a zero
+des numeros) n'est pas compte. Les autres trous de la coupee sont franchis
+(relecture 9) : elle ne distingue pas une perte de la capture d'un trou que
+la coupe elle-meme a creuse.
 
 Chaque capture est lue en entier puis coupee, comme tcpdump -s.
 """
@@ -147,6 +149,7 @@ M1 = _tcp_dns(_dns(0x1001, _nom(30)))          # 50 octets : coupe a 42
 M2 = _tcp_dns(_dns(0x1002, _nom(30)))
 M3 = _tcp_dns(_dns(0x1003, _nom(30)))
 GROS = _tcp_dns(_dns(0x1004, _nom(30)) + b"\x00" * 9950)   # 10 000 octets
+MOYEN = _tcp_dns(_dns(0x1005, _nom(30)) + b"\x00" * 2858)   # 2 908 octets
 
 
 @pytest.mark.parametrize("nom, segments, attendu", [
@@ -204,9 +207,22 @@ GROS = _tcp_dns(_dns(0x1004, _nom(30)) + b"\x00" * 9950)   # 10 000 octets
     # Le message suivant commence avant la garde : la capture entiere en
     # lirait l'en-tete, la coupee non.
     ("garde_message_suivant_dans_la_garde", [(1000, 9000, (M1 + GROS)[:42])], True),
-    # Paquet perdu par la capture avant un segment coupe : la lecture
-    # s'arrete au trou, sur la capture entiere aussi.
-    ("trou_avant_le_segment_coupe", [(1000, 50, M1), (1100, 50, M3[:42])], False),
+    # Un trou dans la coupee, avant un segment coupe. Paquet que la coupe a
+    # prive de son en-tete TCP (lui seul portait des en-tetes d'extension) :
+    # la capture entiere lit la suite. Paquet perdu par la capture : elle ne
+    # la lit pas. La coupee ne les distingue pas ; la connexion est comptee
+    # (relecture 9 : se taire perdait les vrais, compter coute les faux).
+    ("trou_avant_le_segment_coupe", [(1000, 50, M1), (1100, 50, M3[:42])], True),
+    # Segment dont l'en-tete IP annonce une longueur nulle (capture prise
+    # avant la segmentation TSO ou LSO) : sa charge annoncee devient les
+    # octets gardes, et la coupee y voit un trou que l'entiere n'a pas. La
+    # capture entiere lit la suite : comptee.
+    ("longueur_ip_nulle_puis_suite", [(1000, 42, MOYEN[:42]), (1000 + len(MOYEN), 50, M2[:42])],
+     True),
+    # La garde atteinte par un segment qui n'est pas le premier : l'etendue
+    # s'arrete au trou qui le suit, comme la capture entiere.
+    ("garde_apres_un_premier_segment", [(1000, 50, M1), (1050, len(GROS), GROS[:42]),
+                                        (1050 + len(GROS), 50, M2[:42])], False),
     # TCP Fast Open refuse : les donnees du SYN sont placees au numero
     # initial, la question renvoyee un octet plus loin. Rien d'autre a lire.
     ("fast_open_refuse", [(999, 50, M1[:42]), (1000, 50, M1[:42])], False),
@@ -298,6 +314,28 @@ def test_gros_segment_puis_suite_n_accuse_pas_le_snaplen(tmp_path, capsys):
     entier, coupe = _lue(capsys, tmp_path, "gros_segment", trames)
     assert entier[2] == coupe[2] == 0
     assert entier[:2] == coupe[:2]
+
+
+def test_longueur_ip_nulle_puis_suite_est_comptee(tmp_path, capsys):
+    # Relecture 9 : la premiere reponse (2 908 octets) part en un segment dont
+    # l'en-tete IP annonce une longueur totale nulle, comme une capture prise
+    # sur l'emetteur avant la segmentation TSO ou LSO ; la troisieme est une
+    # SERVFAIL. Coupee a 96, la lecture s'arrete apres les octets gardes de la
+    # premiere, et deux questions sortent « pas de reponse » : l'avertissement
+    # doit le dire, la capture entiere lisant tout.
+    n1, n2, n3 = _nom(20), _nom(21), _nom(22)
+    trames = _connexion4([
+        (_tcp_dns(_dns(0x6001, n1)),
+         [_tcp_dns(_dns(0x6001, n1, True, 0, "10.1.2.3") + b"\x00" * 2852)]),
+        (_tcp_dns(_dns(0x6002, n2)), [_tcp_dns(_dns(0x6002, n2, True, 0, "10.1.2.4"))]),
+        (_tcp_dns(_dns(0x6003, n3)), [_tcp_dns(_dns(0x6003, n3, True, 2))]),
+    ], fin_a=6.0)
+    ts, trame = trames[4]                     # la premiere reponse
+    assert len(trame) > 2900 and trame[12:14] == b"\x08\x00"
+    trames[4] = (ts, trame[:16] + b"\x00\x00" + trame[18:])   # longueur totale IPv4 nulle
+    entier, coupe = _lue(capsys, tmp_path, "longueur_ip_nulle", trames)
+    assert entier == (1, ["dns-clean", "dns-clean", "dns-servfail"], 0)
+    assert coupe == (1, ["dns-clean", "dns-no-answer", "dns-no-answer"], 1)
 
 
 def test_seul_le_sens_serveur_est_coupe(tmp_path, capsys):

@@ -228,7 +228,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 864 automated tests, green on Linux, Windows and macOS
+- **Validated**: 867 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
   Linux kernel (netem, iptables, real sockets — `lab/`), plus the auditd join
@@ -361,13 +361,16 @@ the tool you imagine; real execution describes the one that exists.
     then counts the TCP/53 connections where the cut hides at least one
     whole DNS message; it does not change the exit code. A cut that only
     falls in the last message of a direction, its header read, is not
-    counted: that message is read, and nothing comes after it. Nor is
-    what the full capture does not read either: the rest of a direction
-    after a packet the capture lost, or after a segment longer than 8,192
-    bytes (large zone transfer, segments merged by GRO or TSO), of which
-    the reader keeps only the first 8,192 bytes; a query whose answer
-    comes after it can then come out "no answer", NETWORK, exit code 1,
-    even with full frames.
+    counted: that message is read, and nothing comes after it. Nor is the
+    rest of a direction after a segment longer than 8,192 bytes (large
+    zone transfer, segments merged by GRO or TSO): the reader keeps only
+    the first 8,192 bytes of a segment, and the full capture reads no
+    further; a query whose answer comes after it can then come out "no
+    answer", NETWORK, exit code 1, even with full frames. The same goes
+    after a packet the capture lost, but there the warning does count the
+    connection if a segment of that direction is cut: the cut capture
+    cannot tell that loss from a hole only the cut made (a packet stripped
+    of its TCP header, a segment whose IP header announces a zero length).
 
   When the capture does not even keep the first 12 bytes (IPv6 at
   `-s 68`), DNS is not read at all: no DNS rule applies (SERVFAIL,
