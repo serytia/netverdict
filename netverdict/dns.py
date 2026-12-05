@@ -319,76 +319,43 @@ def parse_dns_over_tcp(ts: float, src: str, dst: str, sport: int, dport: int,
 
 def messages_tcp_non_lus(segments: Iterable[tuple[int, int, bytes]],
                          garde: int) -> bool:
-    """Estime, depuis la capture coupee, si elle a coupe un segment d'un sens
-    d'un flux TCP/53 et qu'au moins un message DNS de ce sens que lirait la
-    capture entiere n'a meme pas son en-tete lu : sa question, sa reponse ou sa panne n'entrent pas
-    dans le rapport, et rien ne le disait (revue du 04/12/2026 : au snaplen
-    par defaut de capture.sh, seul le premier echange d'une connexion etait
-    lu, et rien du tout en IPv6 avec horodatages TCP).
+    """Estime si des en-tetes DNS peuvent manquer dans un sens d'un flux TCP/53.
 
-    `segments` : (numero de sequence, longueur de charge annoncee par les
-    en-tetes IP et TCP ou, pour un segment a longueur IP nulle que la
-    capture a coupe, deduite de la longueur d'origine de sa trame
-    (`pcap.TcpPkt.payload_len_trame`), octets captures), tous les segments
-    de ce sens.
-    `garde` : ce que le lecteur garde au plus d'un segment
-    (`pcap.MAX_TCP_PAYLOAD_KEPT`) ; une charge raccourcie par le lecteur
-    lui-meme n'est pas une coupe de la capture.
+    Chaque triplet donne un numero de sequence, une longueur de charge et les
+    premiers octets gardes par le lecteur. La CLI fournit la charge TCP deduite
+    `payload_len_trame` si elle est disponible, sinon `payload_len`.
+    Ce dernier champ peut lui-meme se reduire aux octets presents chez dpkt.
+    La CLI construit ces triplets avec les paquets retenus dans le flux.
 
-    La reference est ce que lirait la capture ENTIERE, rebatie depuis la
-    coupee : la charge annoncee de chaque segment, bornee par la garde, en
-    numeros de sequence ; un message n'y est lu que si ses 14 premiers
-    octets (longueur et en-tete) y tiennent. Un trou de la coupee n'arrete
-    l'etendue que dans deux cas : un saut de 2**31 ou plus (retour a zero
-    des numeros, que `reassemble_stream` ne traite pas : l'entiere s'y
-    arrete aussi), et la garde d'un segment qui peut etre plus long que
-    `garde`, quand ce segment, prolonge jusqu'au segment suivant, le serait.
-    Peut l'etre un segment qui l'annonce, ou qui ne parait pas coupe : un
-    en-tete IP de longueur nulle (capture prise avant la segmentation TSO ou
-    LSO, comme pktmon sur un serveur Windows) cache sa longueur ; quand
-    l'enregistrement garde une longueur d'origine plus grande que ses
-    octets, l'appelant en deduit la charge (rien ne suit la charge TCP dans
-    une telle trame, prise avant la carte), et le segment se montre coupe ;
-    sinon, sa charge annoncee devient les octets gardes. L'etendue
-    va alors jusqu'a sa garde et s'arrete : s'il l'est, l'entiere n'en lit
-    que `garde` octets, sauf si une reemission couvre la suite (vue de la
-    coupee avec sa longueur, elle prolonge l'etendue ; cachee par la coupe,
-    ou a longueur IP nulle sans longueur d'origine, elle ne la prolonge pas,
-    et la suite n'est pas comptee). Un segment que la coupe montre coupe
-    annonce la longueur que donnent ses en-tetes, et le trou qui le suit est
-    franchi, comme les autres, sauf trou de garde (relecture 9) : la coupee ne distingue pas un paquet perdu par la
-    capture, que l'entiere n'a pas non plus, d'un paquet que la coupe a
-    prive de son en-tete TCP ou de la suite d'un segment a longueur IP nulle
-    sans longueur d'origine, que l'entiere lit. S'y arreter taisait ces
-    derniers ; la suite d'un sens apres une perte de la capture est donc
-    comptee, bien que l'entiere ne la lise pas non plus. Ne comptent pas, en
-    general : une coupe qui ne tombe que dans le dernier message, son
-    en-tete lu (ce message est deja marque `capture_truncated`, et rien ne
-    vient apres) ; ce qui suit un retour a zero des numeros ou la garde d'un
-    segment, celle-ci supposee aussi pour un segment qui ne parait pas coupe
-    et dont la longueur est vraie, quand des octets caches par la coupe le
-    suivent et que les deux depassent `garde` octets (l'entiere lit alors ce
-    qui suit, et ce n'est pas compte) ; un message qui annonce moins de 12
-    octets (la lecture s'y arrete aussi sur une capture entiere). Ces regles
-    rebatissent l'entiere depuis la coupee, qui ne montre pas tout : une
-    perte, une reemission, un paquet que la coupe cache ou un segment a
-    longueur IP nulle sans longueur d'origine peuvent les tromper dans les
-    deux sens ; un sens dont aucun segment ne se montre coupe n'est jamais
-    compte, meme quand la coupe a raccourci de tels segments (forme 8 du
-    README). Elle ne recoit ni les drapeaux, ni les fragments, ni la
-    longueur IP elle-meme : TCP Fast Open accepte, un segment fragmente, un
-    paquet mal forme ou un fichier tronque la trompent aussi. La lecture
-    rejouee ici est celle de `reassemble_stream` puis
-    `parse_dns_over_tcp`, sur les memes octets."""
-    lisibles = []         # (debut, fin, garde possible) lus par l'entiere, par segment
+    Il faut au moins un segment dont les octets gardes sont moins nombreux
+    que min(longueur annoncee, garde). Pour estimer la lecture de reference,
+    on ordonne les intervalles en sequence et on borne chacun par la garde.
+    Un trou d'au moins 2**31 octets arrete le parcours. Pour un autre trou,
+    il faut deux conditions pour arreter l'etendue. Le segment suivant
+    commence au-dela de la garde de celui qui fixe la fin. Ce dernier
+    annonce plus que la garde ou conserve au moins sa longueur annoncee. La fin est alors prolongee
+    au besoin jusqu'a la garde du segment de reference.
+    Les autres trous sont franchis pour les besoins de l'estimation.
+
+    On compare cette etendue aux messages dont le prefixe de deux octets
+    et les douze octets d'en-tete sont lisibles dans le flux reassemble.
+    Si le debut de l'etendue n'a laisse aucun octet, sa taille suffit a
+    l'estimation. Un prefixe atteint annoncant moins de douze octets
+    interrompt le calcul. Un corps incomplet peut deja avoir un en-tete lu.
+
+    L'etendue estimee peut differer de celle que lirait le fichier entier.
+    Les triplets ne donnent ni la cause d'un manque, ni les drapeaux TCP,
+    ni les paquets perdus ou ecartes en amont. Voir les limites DNS/TCP.
+    """
+    lisibles = []         # (debut, fin estimee, garde possible)
     coupe = False
     captures = []
     for seq, annonce, octets in segments:
         if annonce <= 0:
             continue
         lisible = min(annonce, garde)
-        # La garde peut arreter l'entiere dans ce segment s'il annonce plus
-        # que `garde`, ou s'il ne parait pas coupe (longueur IP nulle possible).
+        # On envisage la garde si l'annonce la depasse ou si les octets
+        # gardes couvrent l'annonce, qui peut sous-estimer la charge.
         lisibles.append((seq, seq + lisible, annonce > garde or len(octets) >= annonce))
         if len(octets) < lisible:
             coupe = True
@@ -396,38 +363,36 @@ def messages_tcp_non_lus(segments: Iterable[tuple[int, int, bytes]],
             captures.append((seq, octets))
     if not coupe:
         return False
-    # Etendue que la capture entiere lirait depuis le debut du flux. A debut
-    # et fin egaux, une copie montree coupee passe d'abord : sa longueur vaut
-    # pour l'autre.
+    # A bornes egales, le tri place False avant True pour le dernier champ.
+    # Une copie qui n'etend pas la fin ne remplace pas le choix precedent.
     lisibles.sort()
     debut, fin, garde_possible = lisibles[0]
     depart = debut        # debut du segment qui finit a `fin`
     for d, f, g in lisibles[1:]:
-        if d > fin:       # trou dans la coupee
+        if d > fin:       # trou entre les intervalles annonces et bornes
             if d - fin >= 2 ** 31:
-                break     # retour a zero des numeros : l'entiere s'arrete la aussi
+                break     # ecart compatible avec un retour a zero des sequences
             if garde_possible and d - depart > garde:
-                # Trou de garde : l'entiere ne lit que `garde` octets du segment.
+                # Borne estimee si le trou vient de la garde de ce segment.
                 fin = max(fin, depart + garde)
                 break
         if f > fin:
             fin, depart, garde_possible = f, d, g
     entete = 2 + _HDR_LEN
     if not captures or min(seq for seq, _ in captures) != debut:
-        # Le debut du flux n'a laisse aucun octet : perdu si la capture
-        # entiere en lirait au moins un en-tete.
+        # Sans octet au depart estime, seule l'etendue indique si un
+        # prefixe et un en-tete pourraient tenir.
         return fin - debut >= entete
     flux, _complet = reassemble_stream(captures)
     pos = fin_lue = 0
     while pos + 2 <= len(flux):
         (taille,) = struct.unpack_from("!H", flux, pos)
         if taille < _HDR_LEN:
-            return False  # message invalide : la lecture s'arrete la, coupe ou pas
+            return False  # la longueur lue est trop petite pour un en-tete DNS
         if pos + entete > len(flux):
             break         # en-tete coupe : parse_dns_over_tcp s'arrete la
         fin_lue = pos = pos + 2 + taille
-    # Le message suivant commence a fin_lue : la capture entiere en lirait
-    # l'en-tete s'il tient dans son etendue.
+    # Place suffisante pour un autre en-tete dans l'etendue estimee ?
     return fin - debut >= fin_lue + entete
 
 

@@ -104,14 +104,11 @@ class TcpPkt:
     # exception parce que c'est le repli obligatoire d'une reponse tronquee :
     # sans ces octets, on sait qu'un repli a eu lieu mais pas ce qu'il a donne.
     payload: bytes = b""
-    # Charge d'un segment du port 53 dont l'en-tete IP annonce une longueur
-    # nulle (envoi LSO ou TSO capture avant sa segmentation : c'est ce que
-    # pktmon garde sur un serveur Windows) et que la capture a coupe :
-    # `payload_len` ne vaut alors que les octets gardes, et la charge se
-    # deduit de la longueur d'origine de la trame, que l'enregistrement garde
-    # (trame sans octets de lien apres la charge TCP : une telle trame est
-    # prise sur l'emetteur, avant la carte, donc sans FCS). Seul
-    # l'avertissement du DNS porte par TCP la lit ; None sinon.
+    # Estimation reservee a l'avertissement DNS/TCP. Pour un champ de longueur
+    # IP nul sur le port 53, le record peut indiquer des octets manquants.
+    # Le calcul retire les options TCP manquantes et suppose que la fin de la
+    # trame correspond a celle de TCP. Un suffixe de lien fausse l'estimation.
+    # None indique qu'aucune longueur exploitable n'a ete deduite.
     payload_len_trame: Optional[int] = None
 
     @property
@@ -352,15 +349,17 @@ def _open_reader(f: BinaryIO, lang: str = DEFAULT_LANG):
 
 
 def _lecteur_longueur_d_origine(f: BinaryIO) -> Optional[Callable[[int], Optional[int]]]:
-    """Fonction qui rend la longueur d'origine (`orig_len`) de l'enregistrement
-    que le lecteur dpkt vient de rendre, ou None.
+    """Construit le rappel de lecture d'orig_len, ou rend None.
 
-    dpkt ne rend que l'heure et les octets gardes. La longueur d'origine est
-    relue dans l'en-tete de l'enregistrement, juste avant la position courante
-    du fichier (pcap : 16 octets avant les octets gardes ; pcapng : le bloc
-    que donne la longueur ecrite a sa fin), puis la position est rendue telle
-    quelle : la lecture de dpkt reprend au meme octet. Un en-tete dont les
-    octets gardes ne sont pas ceux que dpkt a rendus ne vaut rien (None)."""
+    Le rappel part de la position laissee par dpkt 1.9.8 apres sa lecture.
+    En pcap, on recule de la taille effectivement rendue et des 16 octets
+    d'en-tete. En pcapng,
+    la longueur finale du bloc permet de retrouver son en-tete EPB ou PB.
+    Le rappel retablit la position du fichier apres cette relecture.
+    Il ne rend orig_len d'un en-tete reconnu que si le caplen relu
+    correspond au nombre d'octets rendus.
+    Cette verification de taille ne compare pas le contenu du paquet.
+    """
     try:
         ici = f.tell()
         f.seek(0)
@@ -683,21 +682,17 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
             if isinstance(data, dpkt.tcp.TCP):
                 st.tcp += 1
                 tcp = data
-                # Longueur du payload calculee depuis les EN-TETES, jamais
-                # depuis les octets captures : une capture en-tetes-seuls
-                # (pktmon 128 octets, tcpdump -s96) tronque les payloads et
-                # len(tcp.data) mentirait sur toutes les longueurs.
+                # Charge historique utilisee par la lecture TCP. Le calcul part
+                # des longueurs IP et TCP, puis se replie sur les donnees de
+                # dpkt si ces longueurs ne fournissent pas de valeur valide.
                 longueur_ip_nulle = False
                 try:
                     if isinstance(ip, dpkt.ip.IP):
                         payload_len = ip.len - (ip.hl * 4) - (tcp.off * 4)
                     else:
-                        # IPv6 : plen compte aussi les en-tetes d'extension
-                        # (hop-by-hop, options de destination, routage,
-                        # fragment). Les laisser dedans allongeait chaque
-                        # segment de leur taille : la suite du flux passait
-                        # pour des retransmissions, et un flux sain sortait
-                        # RESEAU.
+                        # plen compte aussi les extensions IPv6 decodees avant
+                        # TCP (dont AH). Les inclure dans la charge peut faire
+                        # passer les segments suivants pour des retransmissions.
                         payload_len = ip.plen - (tcp.off * 4) - sum(
                             h.length for h in getattr(ip, "all_extension_headers", ()))
                     if payload_len < 0:
@@ -705,10 +700,9 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                 except Exception:
                     payload_len = len(tcp.data) if isinstance(tcp.data, bytes) \
                         else len(bytes(tcp.data))
-                    # Seul un champ de longueur NUL cache la charge (LSO, TSO).
-                    # Une longueur non nulle mais plus courte que les en-tetes
-                    # est un paquet mal forme : dpkt a deja coupe ses octets a
-                    # cette longueur, et rien ne s'en deduit (relecture 12).
+                    # Garder le repli historique. Seul un champ IP nul permet
+                    # ici de consulter la longueur d'origine de la trame pour l'alerte.
+                    # Une longueur positive incoherente ne suffit pas.
                     longueur_ip_nulle = getattr(
                         ip, "len" if isinstance(ip, dpkt.ip.IP) else "plen", None) == 0
                 opts = bytes(tcp.opts)
@@ -733,12 +727,10 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                              if (tcp.sport == 53 or tcp.dport == 53)
                                 and tcp.data else b""),
                 )
-                # En-tete IP de longueur nulle sur le port 53 : la longueur
-                # d'origine de la trame dit ce que la coupe a retire. La charge
-                # gardee plus ces octets, moins ceux des options TCP coupees,
-                # est la charge, quel que soit l'en-tete de lien, quand rien ne
-                # suit la charge TCP dans la trame (pas de FCS). Une trame plus
-                # courte que ses en-tetes TCP ne donne rien.
+                # Si le record annonce plus d'octets que ceux disponibles,
+                # retirer de la difference la fin des options TCP manquantes.
+                # Le reste est attribue aux donnees. Un bourrage, un FCS ou
+                # un autre suffixe inclus dans la longueur de trame fausse ce calcul.
                 if longueur_ip_nulle and longueur_d_origine is not None \
                         and (tcp.sport == 53 or tcp.dport == 53):
                     origine = longueur_d_origine(len(buf))

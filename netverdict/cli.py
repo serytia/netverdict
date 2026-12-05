@@ -79,18 +79,15 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     # dans la meme liste. Une reponse tronquee puis rejouee en TCP forme ainsi
     # UNE resolution, et son aboutissement est visible au lieu d'etre suppose.
     msgs = list(cap.dns_msgs)
-    # Connexions TCP/53 dont la coupe de la capture cache au moins un message
-    # DNS entier. Sans ce compte, la lecture s'arretait a la coupe en
-    # silence : au snaplen par defaut de capture.sh, les echanges suivants
-    # d'une connexion n'etaient pas lus, leurs pannes non plus, et une
-    # question repondue apres la coupe sortait « pas de reponse ».
+    # Compter une fois chaque flux oriente vers le port serveur 53 si
+    # l'estimation indique des messages DNS possiblement manquants dans
+    # au moins un sens. Le compte porte sur les flux reconstruits.
     dns_tcp_coupees = 0
     for fl in flows:
         if fl.sport != 53:
             continue
-        # La charge annoncee d'un segment a longueur IP nulle que la capture a
-        # coupe vient de la longueur d'origine de sa trame (`payload_len_trame`) :
-        # sans elle, il ne paraissait pas coupe (relecture 11, pktmon).
+        # L'estimation de charge tiree du record est reservee a l'alerte.
+        # La lecture DNS ci-dessous continue a utiliser la charge capturee.
         if any(messages_tcp_non_lus(
                 [(op.pkt.seq,
                   op.pkt.payload_len if op.pkt.payload_len_trame is None

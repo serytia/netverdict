@@ -250,24 +250,19 @@ STRINGS: dict[str, dict[str, str]] = {
               "concern a query whose answer IS in this file",
     },
     "report.warn_dns_tcp_coupe": {
-        # Les deux verdicts nommes sont les titres des regles dns-no-answer et
-        # dns-truncated-no-tcp-retry : les formes 7 et 8 des limites du README.
-        "fr": "attention : sur {n} connexion(s) TCP/53, la capture a coupe un "
-              "segment, et des messages DNS peuvent ne pas etre lus : le "
-              "verdict DNS peut s'y tromper dans les deux sens (une panne "
-              "perdue, ou une question repondue rendue en « le serveur DNS ne "
-              "repond pas » ou en « aucun repli TCP/53 observe »). Pour les "
-              "lire : les trames entieres (capture.sh -s 65535, capture.ps1 "
-              "-FullPackets), ou capture.sh -s 256 quand les segments TCP/53 sont "
-              "courts (limites du README)",
-        "en": "warning: on {n} TCP/53 connection(s), the capture cut a "
-              "segment, and DNS messages may not be read: "
-              "the DNS verdict can be wrong both ways there (a lost failure, or "
-              "an answered query reported as « the DNS server is not "
-              "answering » or « no TCP/53 retry observed »). To read them: "
-              "full frames (capture.sh -s 65535, capture.ps1 -FullPackets), or "
-              "capture.sh -s 256 when the TCP/53 segments are short (README "
-              "limits)",
+        # Deux verdicts possibles sur une question dont la reponse echappe au lecteur.
+        "fr": "attention : sur {n} connexion(s) TCP/53, des messages DNS peuvent "
+              "manquer au rapport. Une panne peut passer inapercue ou une question "
+              "repondue etre signalee « le serveur DNS ne repond pas » ou "
+              "« aucun repli TCP/53 observe ». Si la taille enregistree etait "
+              "limitee, une nouvelle capture peut garder plus d'octets avec "
+              "capture.sh -s 262144 (Linux) ou capture.ps1 -FullPackets (Windows).",
+        "en": "warning: on {n} TCP/53 connection(s), DNS messages may be missing "
+              "from the report. A failure may go unnoticed or an answered query "
+              "may be reported as « the DNS server is not answering » or "
+              "« no TCP/53 retry observed ». If recorded packet size was limited, "
+              "a new capture may retain more bytes with capture.sh -s 262144 "
+              "(Linux) or capture.ps1 -FullPackets (Windows).",
     },
     "report.warn_dns_unreadable": {
         "fr": "attention : {n} datagramme(s) UDP/53 trop courts pour porter "

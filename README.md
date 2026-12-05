@@ -186,7 +186,7 @@ In other words: truncation removes large transfers, not short secrets — and
 cleartext authentication protocols are precisely short. Treat a bundle as
 sensitive data: review it before sharing it, and reserve the full-packet
 options of the capture scripts (`capture.ps1 -FullPackets` on Windows,
-`capture.sh -s 65535` on Linux) for when they are necessary and deliberate.
+`capture.sh -s 262144` on Linux) for when they are necessary and deliberate.
 
 `--explain` never sends the pcap. It does send the JSON report, and that
 report contains more than verdicts: IP addresses, ports, resolved DNS names,
@@ -228,7 +228,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 906 automated tests, green on Linux, Windows and macOS
+- **Validated**: 932 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
   Linux kernel (netem, iptables, real sockets — `lab/`), plus the auditd join
@@ -346,26 +346,31 @@ the tool you imagine; real execution describes the one that exists.
     less than 12 bytes of the DNS message carried by TCP: the retry is not
     seen, and the verdict blames "no TCP retry", NETWORK, exit code 1,
     usually with the warning about cut TCP/53 connections (see the next
-    shape; it is missing when the cut takes the TCP header, over IPv6 with
-    an extension header for instance);
+    shape); a packet of the retry whose TCP header the cut takes (over
+    IPv6 with an extension header for instance) does not trigger it on its
+    own;
   - a TCP/53 connection carrying several exchanges in a row, one segment of
     which is cut: reading that direction of the stream stops at the cut.
     If it is an answer, the queries whose answer comes after it come out
-    "no answer", NETWORK, exit code 1 ("the capture ends too early",
-    AMBIGUOUS, when it ends just after). If it is a query, the queries that
+    "no answer", NETWORK, exit code 1, or "the capture ends too early",
+    AMBIGUOUS: all the TCP messages of a direction carry the time of the
+    first packet of that direction that keeps data, and the rule measures
+    the wait from that time. If it is a query, the queries that
     come after it are not read, their answers are matched to nothing, and
     their failures (SERVFAIL, NXDOMAIN) are lost: exit code 0 where the
     full capture gives 1. At the default snaplen of `capture.sh`
-    (`-s 96`, on `-i any`), this is the case, for one query per segment,
-    of any query carried by TCP whose name is longer than 4 characters
-    over IPv4 (16 without TCP timestamps; 4 more with SLL, the link header
-    of older tcpdump, instead of SLL2), whatever the name over IPv6
-    without timestamps, and often when two queries share a segment: only
-    the first exchange of a connection is read; over IPv6 with timestamps,
-    DNS carried by TCP is as a rule not read at all. A warning then
-    counts, as a rule, the TCP/53 connections where the cut hides at
-    least one DNS message the full capture would read (at least its
-    header); it does not change the exit code. A cut that only
+    (`-s 96`, on `-i any`), a query carried by TCP, alone in its segment,
+    is cut as soon as its name is longer than 4 characters over IPv4 (16
+    without TCP timestamps; 4 more with SLL, the link header of older
+    tcpdump, instead of SLL2), and whatever the name over IPv6 without
+    timestamps on SLL2; two queries sharing a segment often are too.
+    Reading the direction stops at the first cut: when it falls in the
+    first query, only the first exchange of the connection is read; over
+    IPv6 with timestamps, DNS carried by TCP is as a rule not read at all.
+    A warning then counts, as a rule, the TCP/53 connections where the
+    cut hides at least one DNS message the full capture would read (at
+    least its header); it does not change the exit code. A malformed
+    packet or a truncated file can trigger it too. A cut that only
     falls in the last message of a direction, its header read, is not
     counted: that message is read, and nothing comes after it. Nor, as a
     rule, is the rest of a direction after a segment longer than 8,192 bytes
@@ -384,7 +389,8 @@ the tool you imagine; real execution describes the one that exists.
     captured before segmentation: pktmon, and so `capture.ps1`, keeps a
     Windows server's sends that way, verified on Windows Server 2025) takes
     its length, for this warning, from the original length the capture keeps
-    for each frame (pktmon and tcpdump write it). A capture that does not
+    for each frame (pktmon and tcpdump write it; bytes the frame carries
+    after TCP, an FCS for instance, lengthen it). A capture that does not
     keep it leaves that segment with no visible cut, and a direction with no
     other cut segment is then not counted: the A and AAAA answers of a name,
     each longer than one MSS, captured that way at 128 bytes, leave the
@@ -404,7 +410,7 @@ the tool you imagine; real execution describes the one that exists.
   carries less than about 160 bytes over IPv6, 180 over IPv4 (256 minus the
   headers, TCP timestamps included, no other TCP option; two DNS messages
   sent in the same segment count together). Beyond that, capture whole
-  frames (`capture.sh -s 65535`).
+  frames (`capture.sh -s 262144`).
 - `compare` is experimental: it matches segments by exact sequence number
   and length. Between two real hosts, segmentation offload (TSO, GSO, GRO)
   can cut the same bytes differently at each capture point, and `compare`
