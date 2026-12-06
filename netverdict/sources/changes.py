@@ -19,11 +19,12 @@ _EPOCH_DAY = date(1970, 1, 1)
 _MIN_TS = (date.min - _EPOCH_DAY).days * 86400
 _END_TS = ((date.max - _EPOCH_DAY).days + 1) * 86400
 
-# datetime.fromisoformat tronque les fractions apres la microseconde. Une
-# troncature peut deplacer un changement juste sur une borne de la capture.
+# Les heures Graph et Intune ont sept decimales. Le lecteur accepte 1 a 9
+# chiffres et fromisoformat conserve les six premiers sans arrondir. Cette
+# troncature peut ramener un changement sur la borne a moins d'une microseconde.
 _ISO_STAMP = re.compile(
     r"(?P<date>[^Tt ]+)[Tt ]"
-    r"(?P<clock>[0-9]{2}(?::?[0-9]{2}(?::?[0-9]{2}(?:[.,][0-9]{1,6})?)?)?)"
+    r"(?P<clock>[0-9]{2}(?::?[0-9]{2}(?::?[0-9]{2}(?:[.,][0-9]{1,9})?)?)?)"
     r"(?P<zone>Z|[+-].+)?"
 )
 # Un meme decalage est compact (+013045) ou ponctue (+01:30:45).
@@ -71,7 +72,7 @@ def _records(stream: TextIO) -> Iterator[object]:
 def _iso_datetime(stamp: str) -> datetime:
     match = _ISO_STAMP.fullmatch(stamp)
     if not match:
-        raise ValueError("date ISO avec heure attendue (six decimales au plus)")
+        raise ValueError("date ISO avec heure attendue (neuf decimales au plus)")
     dt = datetime.fromisoformat(f"{match['date']}T{match['clock']}")
     zone = match["zone"]
     if zone is None:

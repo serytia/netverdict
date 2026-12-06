@@ -85,9 +85,14 @@ L'outil qui connait l'infra produit le fichier. Pour le lire, netverdict ne
 se connecte a rien et ne demande aucun identifiant. Chaque objet porte un
 `message` et un `ts` (ISO 8601 ou secondes Unix). Une heure sans fuseau est
 lue dans le fuseau du poste d'analyse et signalee comme approximative.
-La fraction de seconde d'une heure ISO ou d'un decalage accepte jusqu'a
-six chiffres. Le message doit
-contenir du texte dans les 300 premiers caracteres conserves pour le rapport.
+Pour lire les exports Microsoft Graph et Intune a sept decimales, le lecteur
+accepte de 1 a 9 chiffres dans la fraction de seconde de l'heure ISO.
+Il tronque a la microseconde avant le fenetrage. Ainsi, `34.1234567` secondes
+deviennent `34.123456`. Un changement survenu moins d'une microseconde
+apres la fin de la capture peut ainsi figurer sur la borne. Un decalage UTC
+avec une fraction de seconde accepte jusqu'a six chiffres.
+Le message doit contenir du texte dans les 300 premiers caracteres conserves
+pour le rapport.
 Utiliser des nombres JSON standard. Un litteral `NaN`, `Infinity` ou
 `-Infinity` invalide la ligne en JSON Lines ou le tableau JSON entier.
 Voici un export `changements.jsonl` de deux lignes.

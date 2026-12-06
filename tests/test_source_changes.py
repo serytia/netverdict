@@ -337,21 +337,42 @@ def test_decalages_invalides_rejetes_sans_normalisation(tmp_path):
     assert (stats.total_lines, stats.parsed, stats.unparsed) == (10, 4, 6)
 
 
-def test_decimales_iso_ne_ramenent_pas_un_changement_dans_la_capture(tmp_path, capsys):
+def test_fenetre_apres_troncature_iso_a_la_microseconde(tmp_path, capsys):
     export = tmp_path / "precision.json"
     objets = [
         {"ts": "1970-01-01T00:00:03.002000Z", "message": "Dernier paquet"},
-        {"ts": "1970-01-01T00:00:03.0020001Z", "message": "Apres"},
-        {"ts": "1970-01-01T00:00:03,0020001Z", "message": "Aussi apres"},
+        {"ts": "1970-01-01T00:00:03,002000999Z", "message": "Ramene sur la borne"},
+        {"ts": "1970-01-01T00:00:03.002001001Z", "message": "Reste dehors"},
     ]
     export.write_text(json.dumps(objets), encoding="utf-8")
     assert main(["analyze", str(FIXTURES / "slow_app.pcap"),
                  "--changes", str(export), "--json"]) == 1
     timeline = json.loads(capsys.readouterr().out)["timeline"]
     stats = timeline["stats"]["changes:precision.json"]
-    assert (stats["parsed"], stats["unparsed"]) == (1, 2)
+    assert (stats["parsed"], stats["unparsed"]) == (3, 0)
     assert [(e["ts"], e["message"]) for e in timeline["events"]] == [
-        (3.002, "Dernier paquet")]
+        (3.002, "Dernier paquet"), (3.002, "Ramene sur la borne")]
+
+
+def test_heure_graph_a_sept_decimales_tronquee(tmp_path):
+    export = tmp_path / "intune.jsonl"
+    export.write_text('{"ts":"2026-12-06T09:12:34.1234567Z","message":"Strategie"}',
+                      encoding="utf-8")
+    (evenement,), stats = parse(export)
+    assert (stats.parsed, stats.unparsed) == (1, 0)
+    # 20793 jours depuis 1970, puis 9 h 12 min 34 s UTC.
+    assert evenement.ts == 1_796_548_354.123456
+    assert evenement.tz_known is True
+
+
+def test_dix_decimales_iso_rejetees(tmp_path):
+    export = tmp_path / "precision.jsonl"
+    export.write_text('{"ts":"1970-01-01T00:00:00.1234567890Z","message":"Dix"}\n'
+                      '{"ts":"1970-01-01T00:00:00.1Z","message":"Suivant"}\n',
+                      encoding="utf-8")
+    evenements, stats = parse(export)
+    assert (stats.total_lines, stats.parsed, stats.unparsed) == (2, 1, 1)
+    assert [(e.ts, e.message) for e in evenements] == [(0.1, "Suivant")]
 
 
 def test_separateurs_et_marques_bidi_preservent_le_texte_legitime(tmp_path):

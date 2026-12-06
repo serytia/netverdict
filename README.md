@@ -116,10 +116,15 @@ The tool that manages the infrastructure produces the file. netverdict reads
 it offline, with no connection to that tool and no credentials. Each record
 needs a `message` and a `ts` (ISO 8601 or Unix seconds). A time without an
 offset uses the analysis host's local timezone and is marked approximate.
-Fractional seconds in ISO timestamps and offsets accept up to six digits.
-The message must contain
-text within the first 300 characters kept for the report. Use standard JSON
-numbers. A literal `NaN` or `Infinity` (including `-Infinity`) invalidates
+To read seven-digit timestamps from Microsoft Graph and Intune, netverdict
+accepts 1 to 9 fractional digits in the ISO time of day. It truncates to
+microseconds before applying the window, so `34.1234567` seconds becomes
+`34.123456`. A change less than one microsecond after the capture ends can
+therefore fall on the boundary. UTC offsets with fractional seconds accept
+up to six digits.
+The message must contain text within the first 300 characters kept for the
+report. Use standard JSON numbers. A literal `NaN` or `Infinity` (including
+`-Infinity`) invalidates
 that JSON Lines record or the whole JSON array.
 Here is a two-line `changes.jsonl` export.
 
