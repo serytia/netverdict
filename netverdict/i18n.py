@@ -684,7 +684,17 @@ STRINGS: dict[str, dict[str, str]] = {
               "permissions (often 0640 root:adm on /var/log/audit/audit.log).",
     },
 
+    # ------------------------------------------------- sources/changes.py
+    "err.changes_unreadable": {
+        "fr": "Fichier de changements illisible ({path}) : {e}",
+        "en": "Cannot read changes file ({path}): {e}",
+    },
+
     # --- Avertissements de parseur, affiches en evidence dans le rapport ---
+    "note.changes_unknown_category": {
+        "fr": "Entrees de categorie inconnue classees en info : {n}.",
+        "en": "Entries with an unknown category classified as info: {n}.",
+    },
     "note.evtx_empty": {
         "fr": "aucun evenement lu dans ce fichier. S'il ne devait pas etre "
               "vide : verifier l'export (canal, filtre de date, droits) — pour "
@@ -913,6 +923,13 @@ STRINGS: dict[str, dict[str, str]] = {
               "finds the process behind a flow even once it is dead (the "
               "Linux counterpart of Sysmon)",
     },
+    "help.changes": {
+        "fr": "Changements d'infrastructure dates, tableau JSON ou JSON Lines "
+              "(cumulable)",
+        "en": "Dated infrastructure changes, JSON array or JSON Lines "
+              "(repeatable)",
+    },
+    "help.changes_metavar": {"fr": "FICHIER", "en": "FILE"},
     "help.syslog_tz": {
         "fr": "Fuseau des lignes RFC3164 (sans fuseau dans le format) : UTC, "
               "un decalage fixe (+02:00) ou un nom IANA (Europe/Paris). Par "

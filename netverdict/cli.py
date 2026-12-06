@@ -189,7 +189,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             return 2
 
     timeline = None
-    if args.events or args.syslog or args.audit:
+    if args.events or args.syslog or args.audit or args.changes:
         from .timeline import Timeline
         timeline = Timeline()
         # OSError attrape aussi : un chemin --events/--syslog invalide doit
@@ -253,6 +253,14 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 print(f"--audit {path}: {e}", file=sys.stderr)
                 return 2
             timeline.add_source(f"audit:{Path(path).name}", evs, st)
+        for path in args.changes:
+            from .sources import changes
+            try:
+                evs, st = changes.parse(path, lang)
+            except (ValueError, OSError) as e:
+                print(f"--changes: {e}", file=sys.stderr)
+                return 2
+            timeline.add_source(f"changes:{Path(path).name}", evs, st)
     # Balayages de ports : lus dans la CAPTURE, donc disponibles meme sans
     # aucune source de journaux. Quand il y en a un et qu'aucune source n'a ete
     # fournie, on cree la timeline pour lui : taire un scan present dans le
@@ -524,6 +532,9 @@ def main(argv: list[str] | None = None) -> int:
                     help=t("help.syslog", hlang))
     pa.add_argument("--audit", action="append", default=[],
                     help=t("help.audit", hlang))
+    pa.add_argument("--changes", action="append", default=[],
+                    metavar=t("help.changes_metavar", hlang),
+                    help=t("help.changes", hlang))
     pa.add_argument("--syslog-tz", metavar=t("help.syslog_tz_metavar", hlang),
                     help=t("help.syslog_tz", hlang))
     pa.add_argument("--rules", action="append", default=[],

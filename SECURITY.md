@@ -22,8 +22,9 @@ Worth stating plainly, because the tool is fed packet captures:
   - IP addresses, ports, and resolved DNS names (your internal hostnames);
   - process names, PIDs and **usernames**, when host sources are used;
   - **the message body of every timeline entry** — that is, the actual text
-    of the Windows events, syslog lines or audit records you passed with
-    `--events` / `--syslog` / `--audit`, truncated to 300 characters each.
+    of the Windows events, syslog lines, audit records or infrastructure changes
+    supplied with `--events` / `--syslog` / `--audit` / `--changes`, truncated
+    to 300 characters each.
     Those lines routinely carry hostnames, account names, paths and
     command lines.
 

@@ -74,11 +74,25 @@ netverdict analyze capture.pcapng --json          # sortie machine
 netverdict analyze capture.pcapng --explain       # + synthese narrative (API Claude)
 
 # v1.1 : croiser avec ce qui a change dans l'infra (timeline)
-netverdict analyze capture.pcapng --events events.xml --syslog fw01.log
+netverdict analyze capture.pcapng --events events.xml --syslog fw01.log --changes changements.jsonl
 #   --events : events Windows (.evtx avec l'extra [evtx], ou export XML :
 #              wevtutil qe System /f:xml > events.xml)
 #   --syslog : fichiers syslog plats (RFC3164/RFC5424 melanges acceptes)
+#   --changes : changements d'infra dates, en tableau JSON ou JSON Lines. Repeter pour plusieurs fichiers.
+```
 
+L'outil qui connait l'infra produit le fichier. Pour le lire, netverdict ne
+se connecte a rien et ne demande aucun identifiant. Chaque objet porte un
+`message` et un `ts` (ISO 8601 ou secondes Unix). Une heure sans fuseau est
+lue dans le fuseau du poste d'analyse et signalee comme approximative.
+Voici un export `changements.jsonl` de deux lignes.
+
+```jsonl
+{"ts":"2026-12-06T09:30:00+01:00","message":"Strategie pare-feu appliquee","source":"intune","host":"pc-17","category":"change","ident":"FW-12"}
+{"ts":"2026-12-06T08:31:00Z","message":"Spouleur redemarre","host":"pc-17","category":"service","severity":1}
+```
+
+```
 # Fuseau des lignes RFC3164 (le format n'en porte AUCUN). A donner des que le
 # syslog ne vient pas d'une machine reglee comme le poste d'analyse : sinon les
 # evenements se decalent et sortent de la fenetre, en silence.
@@ -147,9 +161,10 @@ Code retour : `0` = rien d'anormal, `1` = au moins un verdict, `2` = erreur.
 
 ### Langue de la sortie
 
-`--lang {fr,en}` traduit **tout ce qu'un humain lit** : titres de verdict,
-preuves, pistes de correction, timeline, `--help`, messages d'erreur, et la
-langue demandee au modele par `--explain`. **Depuis 0.7.0 le defaut est `en`**
+`--lang {fr,en}` choisit la langue des verdicts, des preuves, des pistes de
+correction, de la timeline, des messages d'erreur et de la synthese
+`--explain`. Les descriptions des options de
+`--help` suivent `NETVERDICT_LANG`. **Depuis 0.7.0 le defaut est `en`**
 (l'outil est sur PyPI, son public est international) : les francophones passent
 `--lang fr` ou exportent `NETVERDICT_LANG=fr` une fois pour toutes. `--lang`
 prime sur `$NETVERDICT_LANG`, qui prime sur le defaut.
@@ -194,7 +209,7 @@ L'option `--explain` n'envoie jamais le pcap. Elle envoie en revanche le
 rapport JSON, et celui-ci contient plus que des verdicts : adresses IP, ports,
 noms DNS resolus, et — quand des sources hote sont fournies — noms de process,
 noms d'utilisateurs, ainsi que **le corps de chaque ligne de journal** passee
-par `--events` / `--syslog` / `--audit`. Voir
+par `--events` / `--syslog` / `--audit` / `--changes`. Voir
 [SECURITY.md](https://github.com/serytia/netverdict/blob/main/SECURITY.md).
 
 ## DNS : le temps que le TCP ne peut pas montrer
