@@ -98,13 +98,23 @@ def render_timeline(tl: Timeline, incident_ts: Optional[float],
     con.print(Text(t(entete, lang), style="bold"))
     changes = tl.changes()
     if not changes:
-        con.print(Text("  " + t("timeline.no_change", lang), style="dim"))
+        message = "timeline.no_change"
+        if any(name.startswith("changes:") for name in tl.stats):
+            # Les comptes portent sur tout le fichier, meme si la fenetre
+            # a ensuite retire chaque entree lue.
+            if any(st.parsed for st in tl.stats.values()):
+                message = "timeline.no_change_retained"
+            else:
+                message = "timeline.no_usable_entries"
+        con.print(Text("  " + t(message, lang), style="dim"))
     for e in changes[:top]:
         line = Text()
         line.append(f"  {_fmt_ts(e.ts, e.tz_known)}  ")
         line.append(f"[{e.category}] ", style="bold cyan")
         line.append(f"{e.host} — {e.message} ")
         line.append(f"({e.source}:{e.ident})", style="dim")
+        if e.source_file:
+            line.append(f" [{e.source_file}]", style="dim")
         # Suspect : changement qui precede de peu le debut de l'incident.
         # Sur un timestamp sans fuseau fiable, pas de delta a la seconde :
         # afficher une precision qu'on n'a pas serait mentir.
@@ -555,9 +565,10 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
             for sp in mes_suspects:
                 e = sp.event
                 marque = "*" if sp.affinity else "-"
+                provenance = f" [{e.source_file}]" if e.source_file else ""
                 body.append(f"  {marque} {_fmt_ts(e.ts, e.tz_known)} "
                             f"[{e.category}] {e.host} — {e.message} "
-                            f"({sp.describe(lang)})\n",
+                            f"({sp.describe(lang)}){provenance}\n",
                             style="yellow" if sp.affinity else "")
             if any(sp.affinity for sp in mes_suspects):
                 body.append(f"    {t('report.suspects_legend', lang)}\n",
@@ -757,6 +768,7 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
                 "category": sp.event.category,
                 "ident": sp.event.ident,
                 "message": sp.event.message,
+                **({"source_file": sp.event.source_file} if sp.event.source_file else {}),
             } for sp in suspects]
         out["flows"].append(entry)
     if timeline is not None:
@@ -767,6 +779,7 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
                 "category": e.category, "severity": e.severity,
                 "ident": e.ident, "message": e.message,
                 "tz_known": e.tz_known,
+                **({"source_file": e.source_file} if e.source_file else {}),
             } for e in timeline.events],
             "stats": {k: {"total_lines": v.total_lines, "parsed": v.parsed,
                           "unparsed": v.unparsed, "bursts": v.bursts,

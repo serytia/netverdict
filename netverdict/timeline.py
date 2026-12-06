@@ -51,6 +51,18 @@ _MAX_TEXT = 300
 def _clean(text: str) -> str:
     return _CTRL_RE.sub(".", text)[:_MAX_TEXT]
 
+
+# Une chaine JSON peut meme contenir un demi-codet isole. Les noms de
+# fichiers suivent la meme regle d'affichage, sans la limite des messages.
+_CHANGES_CTRL_RE = re.compile(
+    _CTRL_RE.pattern + r"|[\u061c\u2028\u2029\u206a-\u206f\ud800-\udfff]"
+)
+
+
+def clean_changes_text(text: str) -> str:
+    return _CHANGES_CTRL_RE.sub(".", text)
+
+
 # Categories fermees — le rapport et les regles de correlation s'appuient
 # dessus, on n'invente pas de categorie dans un parseur sans l'ajouter ici.
 CATEGORIES = {
@@ -164,6 +176,9 @@ class TimelineEvent:
     message: str
     tz_known: bool = True
     connection: Optional[ConnectionInfo] = None
+    # Cle du compteur de lecture, attribuee apres resolution des homonymes.
+    # Le champ source reste le nom du producteur declare dans le fichier.
+    source_file: Optional[str] = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         if self.category not in CATEGORIES:
@@ -223,6 +238,10 @@ class Timeline:
 
     def add_source(self, name: str, events: Iterable[TimelineEvent],
                    stats: SourceStats) -> None:
+        is_changes = name.startswith("changes:")
+        if is_changes:
+            # Deux noms differents peuvent aussi devenir identiques a l'affichage.
+            name = clean_changes_text(name)
         # Deux fichiers homonymes (hostA/syslog.log, hostB/syslog.log) ne
         # doivent pas ecraser leurs stats : suffixe de collision.
         key = name
@@ -230,7 +249,12 @@ class Timeline:
         while key in self.stats:
             key = f"{name}#{n}"
             n += 1
-        self.events.extend(events)
+        if is_changes:
+            for event in events:
+                event.source_file = key
+                self.events.append(event)
+        else:
+            self.events.extend(events)
         self.events.sort(key=lambda e: e.ts)
         self.stats[key] = stats
 

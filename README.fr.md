@@ -85,12 +85,24 @@ L'outil qui connait l'infra produit le fichier. Pour le lire, netverdict ne
 se connecte a rien et ne demande aucun identifiant. Chaque objet porte un
 `message` et un `ts` (ISO 8601 ou secondes Unix). Une heure sans fuseau est
 lue dans le fuseau du poste d'analyse et signalee comme approximative.
+La fraction de seconde d'une heure ISO ou d'un decalage accepte jusqu'a
+six chiffres. Le message doit
+contenir du texte dans les 300 premiers caracteres conserves pour le rapport.
+Utiliser des nombres JSON standard. Un litteral `NaN`, `Infinity` ou
+`-Infinity` invalide la ligne en JSON Lines ou le tableau JSON entier.
 Voici un export `changements.jsonl` de deux lignes.
 
 ```jsonl
 {"ts":"2026-12-06T09:30:00+01:00","message":"Strategie pare-feu appliquee","source":"intune","host":"pc-17","category":"change","ident":"FW-12"}
 {"ts":"2026-12-06T08:31:00Z","message":"Spouleur redemarre","host":"pc-17","category":"service","severity":1}
 ```
+
+La fenetre commence 15 minutes avant le premier paquet TCP et se termine au
+dernier paquet TCP. Sans paquet TCP, toutes les dates importees sont conservees.
+Pour chaque evenement ou suspect importe, `source` nomme le producteur et
+`source_file` designe le fichier dans les compteurs, par exemple
+`changes:changements.jsonl`. En cas de collision, les fichiers suivants
+recoivent le suffixe `#2`, puis `#3`.
 
 ```
 # Fuseau des lignes RFC3164 (le format n'en porte AUCUN). A donner des que le

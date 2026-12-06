@@ -3,20 +3,36 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from itertools import chain
 from pathlib import Path
 from typing import TextIO
 
 from ..i18n import DEFAULT_LANG, t
-from ..timeline import CATEGORIES, SourceStats, TimelineEvent, _clean
+from ..timeline import CATEGORIES, SourceStats, TimelineEvent, _MAX_TEXT, clean_changes_text
 
 # Bornes du calendrier UTC, sans appeler le localtime du systeme
 # (les epochs negatifs sont notamment utiles sur les captures anonymisees).
 _EPOCH_DAY = date(1970, 1, 1)
 _MIN_TS = (date.min - _EPOCH_DAY).days * 86400
 _END_TS = ((date.max - _EPOCH_DAY).days + 1) * 86400
+
+# datetime.fromisoformat tronque les fractions apres la microseconde. Une
+# troncature peut deplacer un changement juste sur une borne de la capture.
+_ISO_STAMP = re.compile(
+    r"(?P<date>[^Tt ]+)[Tt ]"
+    r"(?P<clock>[0-9]{2}(?::?[0-9]{2}(?::?[0-9]{2}(?:[.,][0-9]{1,6})?)?)?)"
+    r"(?P<zone>Z|[+-].+)?"
+)
+# Un meme decalage est compact (+013045) ou ponctue (+01:30:45).
+# fromisoformat accepte +01:60 et le convertit silencieusement en +02:00.
+_ISO_OFFSET = re.compile(
+    r"(?P<sign>[+-])(?P<hours>[01][0-9]|2[0-3])"
+    r"(?:(?P<sep>:?)(?P<minutes>[0-5][0-9])"
+    r"(?:(?P=sep)(?P<seconds>[0-5][0-9])(?:[.,](?P<fraction>[0-9]{1,6}))?)?)?"
+)
 
 
 def _integer(digits: str) -> int | None:
@@ -28,32 +44,52 @@ def _integer(digits: str) -> int | None:
         return None
 
 
+def _reject_constant(token: str) -> None:
+    # Le decodeur accepte par defaut ces extensions, meme dans un champ ignore.
+    raise ValueError(f"constante JSON invalide : {token}")
+
+
 def _records(stream: TextIO) -> Iterator[object]:
     first = next((line for line in stream if line.strip()), "")
     if first.lstrip().startswith("["):
         # Un tableau peut etre indente. Si sa syntaxe est cassee, les
         # frontieres des objets ne sont plus fiables : erreur de fichier.
-        yield from json.loads(first + stream.read(), parse_int=_integer)
+        yield from json.loads(first + stream.read(), parse_int=_integer,
+                              parse_constant=_reject_constant)
         return
 
     for line in chain((first,), stream):
         if not line.strip():
             continue
         try:
-            yield json.loads(line, parse_int=_integer)
+            yield json.loads(line, parse_int=_integer, parse_constant=_reject_constant)
         except (ValueError, RecursionError):
             # En JSON Lines, la prochaine ligne est toujours independante.
             yield None
 
 
+def _iso_datetime(stamp: str) -> datetime:
+    match = _ISO_STAMP.fullmatch(stamp)
+    if not match:
+        raise ValueError("date ISO avec heure attendue (six decimales au plus)")
+    dt = datetime.fromisoformat(f"{match['date']}T{match['clock']}")
+    zone = match["zone"]
+    if zone is None:
+        return dt
+    if zone == "Z":
+        return dt.replace(tzinfo=timezone.utc)
+    offset = _ISO_OFFSET.fullmatch(zone)
+    if not offset:
+        raise ValueError("decalage ISO invalide")
+    delta = timedelta(hours=int(offset["hours"]), minutes=int(offset["minutes"] or 0),
+                      seconds=int(offset["seconds"] or 0),
+                      microseconds=int((offset["fraction"] or "").ljust(6, "0")))
+    return dt.replace(tzinfo=timezone(-delta if offset["sign"] == "-" else delta))
+
+
 def _timestamp(value: object) -> tuple[float, bool]:
     if isinstance(value, str):
-        stamp = value.strip()
-        # fromisoformat accepte une date seule et lui invente minuit.
-        # Un tel instant pourrait devenir un suspect par simple coincidence.
-        if not any(separator in stamp for separator in ("T", "t", " ")):
-            raise ValueError("heure absente de la date ISO")
-        dt = datetime.fromisoformat(stamp)
+        dt = _iso_datetime(value.strip())
         # Comme RFC3164, une heure naive utilise le fuseau local a cette
         # date. La timeline signalera l'incertitude jusque dans les suspects.
         ts = dt.timestamp()
@@ -75,8 +111,13 @@ def _event(record: object) -> tuple[TimelineEvent, bool]:
         raise ValueError("objet attendu")
     ts, tz_known = _timestamp(record.get("ts"))
     message = record.get("message")
-    if not isinstance(message, str) or not message.strip():
+    if not isinstance(message, str):
         raise ValueError("message absent ou vide")
+    # Des tabulations avant la coupe deviendraient des points au nettoyage.
+    # Le texte utile doit se trouver dans la partie effectivement lisible.
+    message = message[:_MAX_TEXT]
+    if not message.strip():
+        raise ValueError("message vide apres troncature")
     host = record.get("host", "")
     source = record.get("source", "changes")
     ident = record.get("ident", "")
@@ -92,10 +133,14 @@ def _event(record: object) -> tuple[TimelineEvent, bool]:
     unknown = not isinstance(category, str) or category not in CATEGORIES
     # La source vient du fichier et s'affiche au terminal, contrairement
     # aux noms constants des autres parseurs. Appliquer le meme nettoyage.
-    source = _clean(source.strip().lower()) or "changes"
-    return TimelineEvent(ts=ts, tz_known=tz_known, source=source, host=host,
-                         ident=str(ident), message=message, severity=severity,
-                         category="info" if unknown else category), unknown
+    source = clean_changes_text(source.strip().lower()[:_MAX_TEXT]) or "changes"
+    event = TimelineEvent(ts=ts, tz_known=tz_known, source=source,
+                          host=clean_changes_text(host), ident=clean_changes_text(str(ident)),
+                          message=clean_changes_text(message), severity=severity,
+                          category="info" if unknown else category)
+    if not event.message.strip():
+        raise ValueError("message vide apres nettoyage et troncature")
+    return event, unknown
 
 
 def parse(path: str | Path,
@@ -118,10 +163,13 @@ def parse(path: str | Path,
                 unknown_categories += unknown
     except (OSError, ValueError, RecursionError) as exc:
         detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else exc
-        raise ValueError(
-            t("err.changes_unreadable", lang, path=path, e=detail)) from exc
+        raise ValueError(t("err.changes_unreadable", lang,
+                           path=clean_changes_text(str(path)),
+                           e=clean_changes_text(str(detail)))) from exc
 
     if unknown_categories:
         stats.note = t("note.changes_unknown_category", lang, n=unknown_categories)
+    elif stats.unparsed and not stats.parsed:
+        stats.note = t("note.changes_no_usable_entries", lang)
     events.sort(key=lambda event: event.ts)
     return events, stats

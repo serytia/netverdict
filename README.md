@@ -116,12 +116,23 @@ The tool that manages the infrastructure produces the file. netverdict reads
 it offline, with no connection to that tool and no credentials. Each record
 needs a `message` and a `ts` (ISO 8601 or Unix seconds). A time without an
 offset uses the analysis host's local timezone and is marked approximate.
+Fractional seconds in ISO timestamps and offsets accept up to six digits.
+The message must contain
+text within the first 300 characters kept for the report. Use standard JSON
+numbers. A literal `NaN` or `Infinity` (including `-Infinity`) invalidates
+that JSON Lines record or the whole JSON array.
 Here is a two-line `changes.jsonl` export.
 
 ```jsonl
 {"ts":"2026-12-06T09:30:00+01:00","message":"Firewall policy applied","source":"intune","host":"pc-17","category":"change","ident":"FW-12"}
 {"ts":"2026-12-06T08:31:00Z","message":"Spooler restarted","host":"pc-17","category":"service","severity":1}
 ```
+
+The timeline window starts 15 minutes before the first TCP packet and ends
+at the last TCP packet. With no TCP packets, all imported times are kept.
+For each imported event and suspect, `source` names the producer and
+`source_file` identifies the input file in the read counts, for example
+`changes:changes.jsonl`. When names collide, the next file gets `#2`, then `#3`.
 
 ```
 # Timezone of RFC3164 lines (the format carries NONE). Required whenever the

@@ -385,6 +385,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "en": "no infrastructure changes detected in the window — the sources "
               "provided do not explain the incident by a recent change",
     },
+    "timeline.no_usable_entries": {
+        "fr": "aucune entree exploitable dans les sources fournies",
+        "en": "no usable entries in the supplied sources",
+    },
+    "timeline.no_change_retained": {
+        "fr": "aucun changement d'infrastructure retenu parmi les entrees lues",
+        "en": "no infrastructure changes retained from the parsed entries",
+    },
     "timeline.precedes": {
         "fr": "  << precede l'incident de {delta:.0f}s",
         "en": "  << precedes the incident by {delta:.0f}s",
@@ -691,6 +699,10 @@ STRINGS: dict[str, dict[str, str]] = {
     },
 
     # --- Avertissements de parseur, affiches en evidence dans le rapport ---
+    "note.changes_no_usable_entries": {
+        "fr": "Toutes les entrees de ce fichier ont ete rejetees.",
+        "en": "All entries in this file were rejected.",
+    },
     "note.changes_unknown_category": {
         "fr": "Entrees de categorie inconnue classees en info : {n}.",
         "en": "Entries with an unknown category classified as info: {n}.",
