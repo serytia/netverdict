@@ -3,13 +3,15 @@
 import io
 import json
 from dataclasses import replace
+from datetime import datetime
 
+import dpkt
 import pytest
 from rich.console import Console
 
 from netverdict.burst import BurstEvent
 from netverdict.cli import main
-from netverdict.correlate import suspects_for_dns, suspects_for_udp
+from netverdict.correlate import correlate, suspects_for_dns, suspects_for_udp
 from netverdict.i18n import t
 from netverdict.pcap import Capture
 from netverdict.report import render_console, to_json
@@ -17,7 +19,8 @@ from netverdict.rules.engine import (DnsVerdict, UdpVerdict, evaluate_udp,
                                      load_dns_rules, load_udp_rules)
 from netverdict.timeline import SourceStats, Timeline, TimelineEvent
 from netverdict.udp import UdpSignals
-from test_dns import _ecrire_pcap, _udp53, _verdict, msg
+from test_dns import (CLIENT as DNS_CLIENT, RESOLVER, _ecrire_pcap, _eth_ip, _tcp,
+                      _udp53, _verdict, msg)
 from test_scan import _balayage
 from test_udp import CLIENT, SERVEUR, icmp_pour_udp, udp, verdicts
 
@@ -28,10 +31,10 @@ def _event(ts, category="change", *, tz_known=True):
                          tz_known=tz_known)
 
 
-def _console(timeline, *, dns=(), udp=(), lang="en"):
+def _console(timeline, *, dns=None, udp=None, lang="en"):
     output = io.StringIO()
     render_console(Capture(), [], timeline=timeline, lang=lang,
-                   dns_verdicts=list(dns), udp_verdicts=list(udp),
+                   dns_verdicts=dns, udp_verdicts=udp,
                    console=Console(file=output, width=240, color_system=None))
     return output.getvalue()
 
@@ -55,19 +58,34 @@ def udp_app(tmp_path):
     return uv
 
 
-@pytest.mark.parametrize(("repondue", "fin"), [(True, 0.125), (False, 8.0)])
-def test_dns_fin_incluse_a_la_reponse_ou_en_fin_de_capture(repondue, fin):
-    messages = [msg(0)]
-    if repondue:
-        messages.append(msg(0.125, response=True, tc=True))
-    dv, = _verdict(messages, load_dns_rules(), capture_end=8)
-    assert dv.verdict == "RESEAU"
-    tl = Timeline(events=[_event(0), _event(fin), _event(fin + 0.015625)])
-    data = json.loads(to_json(Capture(), [], timeline=tl, dns_verdicts=[dv]))
+@pytest.mark.parametrize(("repondue", "fin", "apres"), [
+    (True, 0.125, 0.140625), (False, 3.5, 3.515625), (False, 3.5, 603.5),
+])
+def test_dns_fin_a_la_reponse_ou_derniere_tentative(tmp_path, capsys, repondue, fin, apres):
+    packets = [_udp53(0, False), _udp53(fin, repondue, tc=repondue),
+               udp(700, CLIENT, SERVEUR, 40000, 514)]
+    capture = _ecrire_pcap(tmp_path / "longue.pcap", packets)
+    changes = tmp_path / "dates.json"
+    changes.write_text(json.dumps([{"ts": ts, "message": "Policy"} for ts in (0, fin, apres)]))
+    assert main(["analyze", str(capture), "--changes", str(changes), "--json"]) == 1
+    data = json.loads(capsys.readouterr().out)
+    resolution, = data["dns"]
+    assert resolution["verdict"] == "RESEAU"
+    assert resolution["signals"]["observed_ms"] == (125 if repondue else 700000)
+    assert resolution["signals"]["attempts"] == (1 if repondue else 2)
+    assert "t_last_attempt" not in resolution["signals"]
     assert [(s["ts"], s["delay_s"], s["during_flow"], s["affinity"])
-            for s in data["dns"][0]["suspects"]] == [
+            for s in resolution["suspects"]] == [
         (0, 0, False, True), (fin, -fin, True, True),
     ]
+
+
+def test_dns_muette_appel_direct_derniere_tentative_absente_ou_a_zero():
+    dv, = _verdict([msg(-1), msg(0)], load_dns_rules(), capture_end=700)
+    tl = Timeline(events=[_event(-1), _event(0), _event(0.125)])
+    assert [s.event.ts for s in suspects_for_dns(dv, tl)] == [-1]
+    date = replace(dv, t_last_attempt=0.0)
+    assert [s.event.ts for s in suspects_for_dns(date, tl)] == [-1, 0]
 
 
 def test_udp_fin_au_dernier_datagramme_et_delai_signe(udp_app):
@@ -85,8 +103,14 @@ def test_udp_fin_au_dernier_datagramme_et_delai_signe(udp_app):
     }
     panel = _console(tl, udp=[udp_app])
     assert t("report.suspects_header", "en") in panel
-    assert "42 s before the flow" in panel
+    assert "42 s before the transaction" in panel
     assert t("report.suspects_legend", "en") in panel
+
+
+def test_udp_duree_negative_ramenee_a_zero(udp_app):
+    uv = replace(udp_app, signals=replace(udp_app.signals, duration_s=-1))
+    tl = Timeline(events=[_event(1000), _event(1000.125)])
+    assert [s.delay_s for s in suspects_for_udp(uv, tl)] == [0]
 
 
 def test_ras_et_absence_de_verdict_sans_suspect():
@@ -132,7 +156,7 @@ def test_fuseau_incertain_dans_le_json_et_le_panneau_dns(dns_reseau):
     assert suspect["delay_s"] == 138
     panel = _console(tl, dns=[dns_reseau], lang="fr")
     assert t("report.suspects_header", "fr") in panel
-    assert "environ 2 min (heure source approximative) avant le flux" in panel
+    assert "environ 2 min (heure source approximative) avant la transaction" in panel
     assert "138 s" not in panel
     assert t("report.suspects_legend", "fr") in panel
 
@@ -145,39 +169,140 @@ def test_rafale_udp_datee_par_son_debut(udp_app):
     suspect, = suspects_for_udp(udp_app, tl)
     assert suspect.event is burst
     assert (suspect.delay_s, suspect.affinity, suspect.during_flow) == (90, True, False)
-    assert ("burst from app on db: 420 lines in 60 s, 90 s before the flow's first packet"
+    assert ("burst from app on db: 420 lines in 60 s, 90 s before the transaction"
             in _console(tl, udp=[udp_app]))
 
 
-def test_scan_du_pcap_seul_preserve_les_panneaux(dns_reseau, udp_app):
+def test_scan_du_pcap_seul_suspect_dns_et_udp(dns_reseau, udp_app):
     tl = Timeline(events=[_balayage(990)], windowed=True)
-    for source_fournie in (False, True):
-        if source_fournie:
-            tl.add_source("syslog:test", [], SourceStats())
-        report = json.loads(to_json(Capture(), [], timeline=tl, dns_verdicts=[dns_reseau],
-                                    udp_verdicts=[udp_app]))
-        assert len(report["scans"]) == 1
-        for section in ("dns", "udp"):
-            record = report[section][0]
-            if source_fournie:
-                assert [s["category"] for s in record["suspects"]] == ["scan"]
-            else:
-                assert "suspects" not in record
-        panel = _console(tl, dns=[dns_reseau], udp=[udp_app])
-        assert panel.count(t("report.suspects_header", "en")) == (2 if source_fournie else 0)
+    report = json.loads(to_json(Capture(), [], timeline=tl, dns_verdicts=[dns_reseau],
+                                udp_verdicts=[udp_app]))
+    assert len(report["scans"]) == 1
+    for section in ("dns", "udp"):
+        suspect, = report[section][0]["suspects"]
+        assert (suspect["category"], suspect["affinity"], suspect["delay_s"]) == ("scan", True, 10)
+    panel = _console(tl, dns=[dns_reseau], udp=[udp_app])
+    assert panel.count(t("report.suspects_header", "en")) == 2
+
+
+def test_correlate_mixte_et_parite_du_schema_tcp(analyze, dns_reseau, udp_app):
+    _, flux = analyze("syn_no_answer")
+    flux = replace(flux, signals=replace(flux.signals, t_first=1000))
+    tl = Timeline(events=[_event(998)])
+    tl.add_source("changes:controle.jsonl", [_event(999)], SourceStats(parsed=1, total_lines=1))
+    table = correlate([udp_app, flux, DnsVerdict(dns_reseau.signals), dns_reseau], tl)
+    assert set(table) == {0, 1, 3}
+    report = json.loads(to_json(Capture(), [flux], timeline=tl, dns_verdicts=[dns_reseau],
+                                udp_verdicts=[udp_app]))
+    tcp = report["flows"][0]["suspects"]
+    assert [s["delay_s"] for s in tcp] == [1, 2]
+    assert tcp[0]["source_file"] == "changes:controle.jsonl"
+    assert "source_file" not in tcp[1]
+    assert report["dns"][0]["suspects"] == report["udp"][0]["suspects"] == tcp
+
+
+@pytest.mark.parametrize(("lang", "avant", "pendant"), [
+    ("en", "before the transaction", "during the transaction"),
+    ("fr", "avant la transaction", "pendant la transaction"),
+])
+def test_meme_suspect_dans_le_bon_panneau_apres_tri(dns_reseau, udp_app, lang, avant, pendant):
+    dns = [replace(dns_reseau, signals=replace(dns_reseau.signals, qname=name, t_first=ts))
+           for name, ts in (("tard.example", 1100), ("tot.example", 100))]
+    udp = [replace(udp_app, signals=replace(udp_app.signals, cport=port, t_first=ts))
+           for port, ts in ((41002, 3100), (41001, 2100))]
+    rows = [("DNS tot.example", 100.0625, "dns-1", pendant),
+            ("DNS tard.example", 1098, "dns-2", avant),
+            (f"UDP {CLIENT}:41001", 2101, "udp-1", pendant),
+            (f"UDP {CLIENT}:41002", 3098, "udp-2", avant)]
+    tl = Timeline(events=[replace(_event(ts), message=tag) for _, ts, tag, _ in rows])
+    panel = _console(tl, dns=dns, udp=udp, lang=lang)
+    for title, _, tag, position in rows:
+        before_fix = panel.split(title, 1)[1].split(t("report.fix_header", lang), 1)[0]
+        assert t("report.suspects_header", lang) in before_fix
+        assert t("report.suspects_legend", lang) in before_fix
+        assert tag in before_fix and position in before_fix
+        assert all(other not in before_fix for _, _, other, _ in rows if other != tag)
+
+
+@pytest.mark.parametrize("section_absente", ["dns", "udp"])
+def test_section_optionnelle_a_none(dns_reseau, udp_app, section_absente):
+    dns = None if section_absente == "dns" else [dns_reseau]
+    udp = None if section_absente == "udp" else [udp_app]
+    tl = Timeline(events=[_event(999)])
+    report = json.loads(to_json(Capture(), [], timeline=tl, dns_verdicts=dns, udp_verdicts=udp))
+    assert section_absente not in report
+    autre = "udp" if section_absente == "dns" else "dns"
+    assert report[autre][0]["suspects"][0]["ts"] == 999
+    assert _console(tl, dns=dns, udp=udp).count(t("report.suspects_header", "en")) == 1
+
+
+def test_double_verdict_dns_udp_sur_le_port_53(tmp_path, capsys):
+    question = _udp53(1000, False)
+    original = dpkt.ethernet.Ethernet(question[1]).data
+    icmp = dpkt.icmp.ICMP(type=3, code=3, data=dpkt.icmp.ICMP.Unreach(data=original))
+    capture = _ecrire_pcap(tmp_path / "port53.pcap", [
+        question, (1000.125, _eth_ip(RESOLVER, DNS_CLIENT, dpkt.ip.IP_PROTO_ICMP, icmp)),
+        _udp53(1002, False),
+    ])
+    changes = tmp_path / "service.json"
+    changes.write_text('{"ts":999,"message":"Service stopped","category":"service"}')
+    assert main(["analyze", str(capture), "--changes", str(changes), "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    for section, rule, affinity in (("dns", "dns-no-answer", False),
+                                    ("udp", "udp-port-unreachable", True)):
+        row, = report[section]
+        assert row["matches"][0]["rule"] == rule
+        suspect, = row["suspects"]
+        assert (suspect["message"], suspect["delay_s"], suspect["affinity"]) == (
+            "Service stopped", 1, affinity)
+
+
+@pytest.mark.parametrize(("dates", "avertir"), [
+    ([-86400.25, 87000.25], True), ([-86400], False), ([87000], False),
+    ([599, 87001], False), ([], False),
+])
+@pytest.mark.parametrize("lang", ["fr", "en"])
+def test_horloge_compare_le_changement_le_plus_proche_avant_fenetrage(
+        tmp_path, capsys, monkeypatch, dates, avertir, lang):
+    monkeypatch.setenv("COLUMNS", "160")
+    # La capture va de 0 a 600, en desordre sur disque. Le seul TCP est a 10.
+    capture = _ecrire_pcap(tmp_path / "horloges.pcap", [
+        udp(600, CLIENT, SERVEUR, 40000, 514),
+        _udp53(0, False), _udp53(0.125, True, tc=True),
+        _tcp(10, CLIENT, SERVEUR, 40123, 80, dpkt.tcp.TH_SYN, 10, 0),
+    ])
+    changes = tmp_path / "horloges.json"
+    records = [{"ts": ts, "message": "Policy"} for ts in dates]
+    records.append({"ts": 10, "category": "info", "message": "Context"})
+    changes.write_text(json.dumps(records))
+    args = ["analyze", str(capture), "--lang", lang, "--changes", str(changes)]
+    assert main([*args, "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert [e["message"] for e in report["timeline"]["events"]] == ["Context"]
+    message = t("report.clock_warning", lang)
+    assert "\n" not in message and "24" in message
+    if avertir:
+        assert report["clock_warning"] == message
+    else:
+        assert "clock_warning" not in report
+    assert main(args) == 1
+    assert capsys.readouterr().out.count(message) == int(avertir)
 
 
 def test_cli_strategie_intune_sur_deux_resolutions_et_temoin(tmp_path, capsys):
-    # Horaires synthetiques UTC. Les trois questions sont dans la meme fenetre.
+    # Reconstitution synthetique du cas TXT du lab. Le temoin est lui aussi
+    # dans la fenetre, donc seule sa sante explique l'absence de suspects.
+    question = datetime.fromisoformat("2026-12-07T12:27:17+00:00").timestamp()
+    policy = "2026-12-07T12:24:16.143045Z"
     packets = []
-    for ts, qtype, nom, tronquee in ((48436, 1, "microsoft.com", True),
-                                     (48496, 28, "microsoft.com", True),
-                                     (48500, 1, "temoin.example", False)):
+    for ts, qtype, nom, tronquee in ((question, 16, "microsoft.com", True),
+                                     (question + 1, 1, "microsoft.com", True),
+                                     (question + 4, 1, "temoin.example", False)):
         packets.append(_udp53(ts, False, qtype=qtype, qname=nom))
         packets.append(_udp53(ts + 0.125, True, qtype=qtype, qname=nom, tc=tronquee))
     capture = _ecrire_pcap(tmp_path / "dns.pcap", packets)
     changes = tmp_path / "intune.jsonl"
-    changes.write_text(json.dumps({"ts": "1970-01-01T13:24:16Z", "source": "intune",
+    changes.write_text(json.dumps({"ts": policy, "source": "intune",
                                    "category": "change", "ident": "policy",
                                    "message": "TCP/53 policy"}) + "\n", encoding="utf-8")
     args = ["analyze", str(capture), "--lang", "en", "--json"]
@@ -185,17 +310,27 @@ def test_cli_strategie_intune_sur_deux_resolutions_et_temoin(tmp_path, capsys):
     sans_source = json.loads(capsys.readouterr().out)
     assert main([*args, "--changes", str(changes)]) == 1
     rapport = json.loads(capsys.readouterr().out)
-    a, aaaa, temoin = rapport["dns"]
-    assert [v["qname"] for v in (a, aaaa, temoin)] == [
+    txt, a, temoin = rapport["dns"]
+    assert [v["qname"] for v in (txt, a, temoin)] == [
         "microsoft.com", "microsoft.com", "temoin.example"]
-    assert [v["verdict"] for v in (a, aaaa, temoin)] == ["RESEAU", "RESEAU", "RAS"]
-    for row, delay in ((a, 180), (aaaa, 240)):
+    assert [v["verdict"] for v in (txt, a, temoin)] == ["RESEAU", "RESEAU", "RAS"]
+    assert "clock_warning" not in rapport
+    for row, delay in ((txt, 180.856955), (a, 181.856955)):
+        assert row["matches"][0]["rule"] == "dns-truncated-no-tcp-retry"
         suspect, = row.pop("suspects")
         assert suspect == {
-            "ts": 48256, "delay_s": delay, "during_flow": False, "affinity": True,
+            "ts": datetime.fromisoformat(policy).timestamp(),
+            "delay_s": pytest.approx(delay, rel=0, abs=1e-6), "during_flow": False, "affinity": True,
             "tz_known": True, "source": "intune", "host": "", "category": "change",
             "ident": "policy", "message": "TCP/53 policy", "source_file": "changes:intune.jsonl",
         }
     assert "suspects" not in temoin
     for section in ("dns", "udp", "flows", "stats"):
         assert rapport[section] == sans_source[section]
+
+    raw = _ecrire_pcap(tmp_path / "horloge-vm.pcap",
+                       [(ts - 1_796_636_467.4, packet) for ts, packet in packets])
+    assert main(["analyze", str(raw), "--lang", "en", "--changes", str(changes), "--json"]) == 1
+    rapport = json.loads(capsys.readouterr().out)
+    assert rapport["clock_warning"] == t("report.clock_warning", "en")
+    assert all("suspects" not in row for section in ("dns", "udp", "flows") for row in rapport[section])

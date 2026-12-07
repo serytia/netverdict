@@ -15,8 +15,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
-from .correlate import (Suspect, attributions, correlate, suspects_for_dns,
-                        suspects_for_udp)
+from .correlate import Suspect, attributions, correlate
 from .flows import ScanEvent
 from .i18n import DEFAULT_LANG, t
 # La constante vit desormais dans pcap.py, a cote de la propriete
@@ -24,9 +23,9 @@ from .i18n import DEFAULT_LANG, t
 # de la-bas doivent juger l'aberration au MEME seuil, sinon l'un avertit
 # d'une chose que l'autre continue d'utiliser (backlog 0.8.1).
 from .pcap import Capture, HORODATAGE_ABERRANT_S
-from .rules.engine import FlowVerdict
+from .rules.engine import DnsVerdict, FlowVerdict, UdpVerdict
 from .hostsnap import HostSnapshot
-from .timeline import Timeline
+from .timeline import CHANGE_CATEGORIES, Timeline
 
 VERDICT_STYLE = {
     "RESEAU": "bold red",
@@ -136,7 +135,6 @@ def render_timeline(tl: Timeline, incident_ts: Optional[float],
                                 n=len(changes) - top), style="dim"))
     # O(n) par categorie — jamais de comparaison d'objets sur les listes
     # completes (quadratique sur un gros syslog central).
-    from .timeline import CHANGE_CATEGORIES
     # « burst » est exclu du compte : une rafale a sa propre section juste en
     # dessous, et elle n'est pas une erreur LUE dans la source mais un resume
     # calcule a partir de lignes deja comptees ici. L'inclure ferait compter
@@ -289,17 +287,28 @@ def render_scans(tl: Timeline, con: Console, top: int = 10,
     con.print()
 
 
-def _timeline_for_dns_udp(timeline: Optional[Timeline]) -> Optional[Timeline]:
-    # Sans source fournie, la CLI peut creer une timeline pour les seuls
-    # scans du pcap. Le rapport historique les rattachait uniquement au TCP.
-    # add_source laisse un compteur meme si la source fournie etait vide.
-    if (timeline is not None and not timeline.stats
-            and all(isinstance(e, ScanEvent) for e in timeline.events)):
-        return None
-    return timeline
+def capture_clock_mismatch(cap: Capture, timeline: Optional[Timeline]) -> bool:
+    """Le changement d'infra le plus proche est-il a plus de 24 h de la capture ?"""
+    start, end = cap.t_first_seen, cap.t_last_seen
+    if timeline is None or start is None or end is None:
+        return False
+    distances = (max(start - e.ts, 0.0, e.ts - end) for e in timeline.events
+                 if e.category in CHANGE_CATEGORIES)
+    return min(distances, default=0.0) > 24 * 60 * 60
 
 
-def _append_suspects(body: Text, suspects: list[Suspect], lang: str) -> None:
+def _suspects_by_identity(flows: list[FlowVerdict], dns: Optional[list[DnsVerdict]],
+                          udp: Optional[list[UdpVerdict]],
+                          timeline: Optional[Timeline]) -> dict[int, list[Suspect]]:
+    if timeline is None:
+        return {}
+    transactions = [*flows, *(dns or ()), *(udp or ())]
+    by_index = correlate(transactions, timeline)
+    return {id(transactions[i]): suspects for i, suspects in by_index.items()}
+
+
+def _append_suspects(body: Text, suspects: list[Suspect], lang: str, *,
+                     transaction: bool = False) -> None:
     if not suspects:
         return
     body.append(f"\n{t('report.suspects_header', lang)}\n", style="bold")
@@ -309,7 +318,7 @@ def _append_suspects(body: Text, suspects: list[Suspect], lang: str) -> None:
         provenance = f" [{e.source_file}]" if e.source_file else ""
         body.append(f"  {marque} {_fmt_ts(e.ts, e.tz_known)} "
                     f"[{e.category}] {e.host} — {e.message} "
-                    f"({sp.describe(lang)}){provenance}\n",
+                    f"({sp.describe(lang, transaction=transaction)}){provenance}\n",
                     style="yellow" if sp.affinity else "")
     if any(sp.affinity for sp in suspects):
         body.append(f"    {t('report.suspects_legend', lang)}\n", style="dim")
@@ -320,18 +329,15 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
                    top: int = 10, console: Optional[Console] = None,
                    timeline: Optional[Timeline] = None,
                    lang: str = DEFAULT_LANG,
-                   dns_verdicts: Optional[list] = None,
+                   dns_verdicts: Optional[list[DnsVerdict]] = None,
                    dns_links: Optional[dict] = None,
-                   udp_verdicts: Optional[list] = None,
+                   udp_verdicts: Optional[list[UdpVerdict]] = None,
                    dns_orphelines: int = 0,
-                   dns_tcp_coupees: int = 0) -> None:
+                   dns_tcp_coupees: int = 0, *,
+                   clock_mismatch: Optional[bool] = None) -> None:
     con = console or Console()
     st = cap.stats
-    # Suspects rattaches a chaque flux. Indexe par position dans `verdicts`,
-    # avant tout tri d'affichage — l'ordre d'affichage ne doit pas changer
-    # l'association flux <-> suspects.
-    suspects_par_flux = correlate(verdicts, timeline)
-    timeline_dns_udp = _timeline_for_dns_udp(timeline)
+    suspects = _suspects_by_identity(verdicts, dns_verdicts, udp_verdicts, timeline)
     process_par_flux = attributions(verdicts, timeline)
     position_de = {id(fv): i for i, fv in enumerate(verdicts)}
 
@@ -341,6 +347,10 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
                      non_ip=st.non_ip, frags=st.fragments_skipped,
                      errors=st.parse_errors,
                      flows=len(verdicts)), style="dim"))
+    if clock_mismatch is None:
+        clock_mismatch = capture_clock_mismatch(cap, timeline)
+    if clock_mismatch:
+        con.print(Text(t("report.clock_warning", lang), style="bold yellow"))
     # Honnetete de la mesure : une capture largement illisible ou tronquee
     # doit se voir AVANT les verdicts qu'elle affaiblit.
     if st.total and st.parse_errors / st.total > 0.05:
@@ -447,7 +457,7 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
             if suivants:
                 body.append(f"  * {t('report.dns_leads_to', lang)}"
                             f"{', '.join(sorted(set(suivants)))}\n", style="cyan")
-            _append_suspects(body, suspects_for_dns(dv, timeline_dns_udp), lang)
+            _append_suspects(body, suspects.get(id(dv), []), lang, transaction=True)
             if m.remediation:
                 body.append(f"\n{t('report.fix_header', lang)}\n", style="bold")
                 for line in m.remediation.splitlines():
@@ -513,7 +523,7 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
             if not us.direction_confident:
                 body.append(f"  * {t('report.udp_direction_unsure', lang)}\n",
                             style="dim")
-            _append_suspects(body, suspects_for_udp(uv, timeline_dns_udp), lang)
+            _append_suspects(body, suspects.get(id(uv), []), lang, transaction=True)
             if m.remediation:
                 body.append(f"\n{t('report.fix_header', lang)}\n", style="bold")
                 for line in m.remediation.splitlines():
@@ -588,8 +598,7 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
         # Changements d'infra rattaches a CE flux. Place avant la piste de
         # correction : c'est souvent la reponse la plus rapide, et c'est la
         # que l'admin regarde. Vocabulaire du SOUPCON, jamais de la cause.
-        mes_suspects = suspects_par_flux.get(position_de.get(id(fv), -1), [])
-        _append_suspects(body, mes_suspects, lang)
+        _append_suspects(body, suspects.get(id(fv), []), lang)
 
         if m.remediation:
             body.append(f"\n{t('report.fix_header', lang)}\n", style="bold")
@@ -674,11 +683,12 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
             snapshot: Optional[HostSnapshot] = None,
             timeline: Optional[Timeline] = None,
             lang: str = DEFAULT_LANG,
-            dns_verdicts: Optional[list] = None,
+            dns_verdicts: Optional[list[DnsVerdict]] = None,
             dns_links: Optional[dict] = None,
-            udp_verdicts: Optional[list] = None,
+            udp_verdicts: Optional[list[UdpVerdict]] = None,
             dns_orphelines: int = 0,
-            dns_tcp_coupees: int = 0) -> str:
+            dns_tcp_coupees: int = 0, *,
+            clock_mismatch: Optional[bool] = None) -> str:
     """Rapport machine.
 
     Les CLES et les JETONS (verdict, confidence, side) ne suivent PAS la
@@ -686,8 +696,7 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
     marcher quelle que soit --lang. Seule la PROSE (title, evidence,
     remediation) est localisee — c'est aussi elle que --explain relit."""
     st = cap.stats
-    suspects_par_flux = correlate(verdicts, timeline)
-    timeline_dns_udp = _timeline_for_dns_udp(timeline)
+    suspects = _suspects_by_identity(verdicts, dns_verdicts, udp_verdicts, timeline)
     process_par_flux = attributions(verdicts, timeline)
     out = {
         "netverdict": 1,
@@ -704,6 +713,10 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
                   "mixed_linktypes": st.mixed_linktypes},
         "flows": [],
     }
+    if clock_mismatch is None:
+        clock_mismatch = capture_clock_mismatch(cap, timeline)
+    if clock_mismatch:
+        out["clock_warning"] = t("report.clock_warning", lang)
     if dns_verdicts is not None:
         out["dns"] = [{
             "qname": dv.signals.qname,
@@ -719,7 +732,7 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
                 "evidence": m.evidence,
                 "remediation": m.remediation,
             } for m in dv.matches],
-            **_suspect_fields(suspects_for_dns(dv, timeline_dns_udp)),
+            **_suspect_fields(suspects.get(id(dv), [])),
         } for dv in dns_verdicts]
     if udp_verdicts is not None:
         out["udp"] = [{
@@ -736,7 +749,7 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
                 "evidence": m.evidence,
                 "remediation": m.remediation,
             } for m in uv.matches],
-            **_suspect_fields(suspects_for_udp(uv, timeline_dns_udp)),
+            **_suspect_fields(suspects.get(id(uv), [])),
         } for uv in udp_verdicts]
     dns_links = dns_links or {}
     for index, fv in enumerate(verdicts):
@@ -790,7 +803,7 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
                 "initiated": c.initiated,
                 "ts": attr.event.ts,
             }
-        entry.update(_suspect_fields(suspects_par_flux.get(index, [])))
+        entry.update(_suspect_fields(suspects.get(id(fv), [])))
         out["flows"].append(entry)
     if timeline is not None:
         out["timeline"] = {

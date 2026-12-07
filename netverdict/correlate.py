@@ -25,6 +25,7 @@ cet outil existe pour eviter.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Optional
 
@@ -113,7 +114,7 @@ class Suspect:
     def during_flow(self) -> bool:
         return self.delay_s < 0
 
-    def describe(self, lang: str = DEFAULT_LANG) -> str:
+    def describe(self, lang: str = DEFAULT_LANG, *, transaction: bool = False) -> str:
         """Une ligne pour le rapport. Sur un horodatage sans fuseau fiable
         (RFC3164 sans --syslog-tz), pas de precision a la seconde : afficher
         un chiffre qu'on n'a pas serait mentir.
@@ -132,7 +133,10 @@ class Suspect:
         # Pour une rafale, on nomme l'instant de reference : elle a une duree
         # propre, donc « avant le flux » tout court laisserait croire que la
         # rafale entiere precede le flux alors que seul son DEBUT est date.
-        if self.during_flow:
+        if transaction:
+            position = t("correlate.during_transaction" if self.during_flow
+                         else "correlate.before_transaction", lang)
+        elif self.during_flow:
             position = t("correlate.during_flow", lang)
         else:
             position = t("correlate.before_first_packet" if rafale
@@ -171,10 +175,14 @@ def _suspects_for_transaction(t_first: float, t_end: float, primary: Optional[Ma
     return out[:limit]
 
 
-def suspects_for(fv: FlowVerdict, timeline: Timeline,
+def suspects_for(fv: FlowVerdict | DnsVerdict | UdpVerdict, timeline: Timeline,
                  window_s: float = STRONG_WINDOW_S,
                  limit: int = MAX_SUSPECTS_PER_FLOW) -> list[Suspect]:
-    """Evenements a verifier pour un flux TCP, du plus pertinent au moins."""
+    """Evenements a verifier, du plus pertinent au moins."""
+    if isinstance(fv, DnsVerdict):
+        return suspects_for_dns(fv, timeline, window_s, limit)
+    if isinstance(fv, UdpVerdict):
+        return suspects_for_udp(fv, timeline, window_s, limit)
     s = fv.signals
     return _suspects_for_transaction(s.t_first, s.t_first + max(0.0, s.duration_s),
                                     fv.primary, timeline, window_s, limit)
@@ -183,10 +191,15 @@ def suspects_for(fv: FlowVerdict, timeline: Timeline,
 def suspects_for_dns(dv: DnsVerdict, timeline: Optional[Timeline],
                      window_s: float = STRONG_WINDOW_S,
                      limit: int = MAX_SUSPECTS_PER_FLOW) -> list[Suspect]:
-    """La resolution va de la premiere question a la fin observee, meme sans reponse."""
+    """Une resolution muette se termine a sa derniere tentative observee."""
     s = dv.signals
-    return _suspects_for_transaction(s.t_first, s.t_first + s.observed_ms / 1000,
-                                    dv.primary, timeline, window_s, limit)
+    if s.answered:
+        end = s.t_first + s.observed_ms / 1000
+    else:
+        # Un appelant qui ne fournit que les signaux ne donne pas les dates
+        # des reemissions. La premiere question reste la seule borne certaine.
+        end = dv.t_last_attempt if dv.t_last_attempt is not None else s.t_first
+    return _suspects_for_transaction(s.t_first, end, dv.primary, timeline, window_s, limit)
 
 
 def suspects_for_udp(uv: UdpVerdict, timeline: Optional[Timeline],
@@ -194,7 +207,7 @@ def suspects_for_udp(uv: UdpVerdict, timeline: Optional[Timeline],
                      limit: int = MAX_SUSPECTS_PER_FLOW) -> list[Suspect]:
     """Evenements a verifier jusqu'a la fin de la conversation UDP."""
     s = uv.signals
-    return _suspects_for_transaction(s.t_first, s.t_first + s.duration_s,
+    return _suspects_for_transaction(s.t_first, s.t_first + max(0.0, s.duration_s),
                                     uv.primary, timeline, window_s, limit)
 
 
@@ -395,9 +408,9 @@ def attributions(verdicts: list[FlowVerdict],
             if (a := attribution_for(fv, timeline))}
 
 
-def correlate(verdicts: list[FlowVerdict],
+def correlate(verdicts: Sequence[FlowVerdict | DnsVerdict | UdpVerdict],
               timeline: Optional[Timeline]) -> dict[int, list[Suspect]]:
-    """Table {index du flux dans `verdicts` -> suspects}.
+    """Table {index du verdict dans `verdicts` -> suspects}.
 
     Indexee par position et non par objet : FlowVerdict n'est pas hashable
     (dataclass mutable), et deux flux peuvent partager le meme quadruplet

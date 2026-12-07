@@ -228,6 +228,10 @@ STRINGS: dict[str, dict[str, str]] = {
               "reconstructed (unreadable queries, or answers whose query "
               "predates the capture)",
     },
+    "report.clock_warning": {
+        "fr": "Capture et changements à plus de 24 h d'écart. Aucun rattachement possible.",
+        "en": "Capture and changes are over 24 hours apart. No change can be linked.",
+    },
     "report.warn_horodatage": {
         "fr": "attention : le dernier paquet est date {ecart} s apres le "
               "precedent — horloge d'equipement, capture concatenee ou epoch "
@@ -498,6 +502,14 @@ STRINGS: dict[str, dict[str, str]] = {
     "correlate.during_flow": {
         "fr": "pendant le flux",
         "en": "during the flow",
+    },
+    "correlate.before_transaction": {
+        "fr": "avant la transaction",
+        "en": "before the transaction",
+    },
+    "correlate.during_transaction": {
+        "fr": "pendant la transaction",
+        "en": "during the transaction",
     },
     "correlate.before_flow": {
         "fr": "avant le flux",

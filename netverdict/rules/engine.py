@@ -26,6 +26,7 @@ regle fausse en puissance.
 from __future__ import annotations
 
 import string
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -435,6 +436,9 @@ class DnsVerdict:
 
     signals: DnsSignals
     matches: list[Match] = field(default_factory=list)
+    # Borne de correlation pour une resolution sans reponse. Elle ne fait
+    # pas partie des signaux du moteur ni du JSON.
+    t_last_attempt: Optional[float] = None
 
     @property
     def primary(self) -> Optional[Match]:
@@ -446,9 +450,14 @@ class DnsVerdict:
 
 
 def evaluate_dns(all_signals: list[DnsSignals], rules: list[Rule],
-                 lang: str = DEFAULT_LANG) -> list[DnsVerdict]:
-    return [DnsVerdict(signals=s, matches=_matches_for(s.as_dict(), rules, lang))
-            for s in all_signals]
+                 lang: str = DEFAULT_LANG, *,
+                 last_attempts: Optional[Iterable[float]] = None) -> list[DnsVerdict]:
+    verdicts = [DnsVerdict(signals=s, matches=_matches_for(s.as_dict(), rules, lang))
+                for s in all_signals]
+    if last_attempts is not None:
+        for dv, ts in zip(verdicts, last_attempts, strict=True):
+            dv.t_last_attempt = ts
+    return verdicts
 
 
 @dataclass
