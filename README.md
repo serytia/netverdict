@@ -148,6 +148,12 @@ to floating-point seconds can hide a difference. At present-day dates, that
 difference is less than 1.25 microseconds. A change that then falls on the
 boundary is included.
 
+If the infrastructure change closest to the capture is more than 24 hours
+away from it, the report says so in one line and the JSON carries a
+`clock_warning` key. The capture and change times do not overlap, for
+example with a trace timed from a VM's boot, so none of these changes can be
+linked.
+
 ```
 # Timezone of RFC3164 lines (the format carries NONE). Required whenever the
 # syslog does not come from a machine set like the analysis host: otherwise
@@ -618,6 +624,17 @@ the tool you imagine; real execution describes the one that exists.
   on one half. Prefer an IANA name (`Europe/Paris`), which handles DST. On an
   ambiguous hour (the one that exists twice at fall-back), the first
   occurrence is kept.
+- **Changes and DNS or UDP transactions.** The change window is still
+  bounded by the capture's TCP packets (15 minutes before the first, up to
+  the last). In a capture that mixes TCP with DNS or UDP, a change outside
+  that window is not linked, even if it precedes a DNS or UDP transaction.
+- **Late-applied policies.** Suspects are searched up to 300 s before a
+  transaction starts. An Intune policy changed earlier is not linked, even if
+  the device only applied it later.
+- **"Precedes the incident" marker.** In the timeline, it is still based on
+  the first failing TCP flow, not on a DNS resolution or a UDP conversation.
+- **Clock warning.** It compares changes with the first and last frames
+  seen. An aberrant frame dated far in the future can silence it.
 
 ## Roadmap
 
@@ -736,8 +753,9 @@ netverdict analyze loss.pcap --syslog central.log --syslog-tz UTC
   running (source time approximate)"*): an overlap read on a guessed hour is a
   likely coincidence, not a measurement.
 
-Neither is a verdict. Both are suspects attached to the flows they could plausibly
-explain, and a scan that ended before the trouble started is exactly what the
+Neither is a verdict. Both are suspects attached to the flows, DNS resolutions
+and UDP conversations they could plausibly explain, and a scan that ended
+before the trouble started is exactly what the
 report is for. To replay the demo with a burst in the corpus:
 `python lab/gen_syslog_corpus.py --burst app-billing:900:-180` (off by default).
 
