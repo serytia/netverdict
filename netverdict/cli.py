@@ -18,7 +18,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     from .signals import compute_signals
     from .rules.engine import (load_rules, load_dns_rules, load_udp_rules,
                                evaluate, evaluate_dns, evaluate_udp, RuleError)
-    from .report import render_console, to_json
+    from .report import capture_clock_mismatch, render_console, to_json
     from .dns import (MDNS_PORT, build_resolutions, compute_dns_signals,
                       link_flows, messages_tcp_non_lus, parse_dns_over_tcp,
                       reassemble_stream)
@@ -97,18 +97,20 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 MAX_TCP_PAYLOAD_KEPT) for du_client in (True, False)):
             dns_tcp_coupees += 1
         for du_client in (True, False):
-            segs = [(op.pkt.seq, op.pkt.payload) for op in fl.pkts
-                    if op.from_client is du_client and op.pkt.payload]
-            if not segs:
+            segments = [op.pkt for op in fl.pkts
+                        if op.from_client is du_client and op.pkt.payload]
+            if not segments:
                 continue
-            flux, complet = reassemble_stream(segs)
-            t0 = next(op.pkt.ts for op in fl.pkts
-                      if op.from_client is du_client and op.pkt.payload)
+            premier = segments[0]
+            flux, complet = reassemble_stream((p.seq, p.payload) for p in segments)
+            # Le flux reassemble commence a la sequence minimale, meme si elle arrive plus tard.
+            tcp_ts_inherited = premier.seq != min(p.seq for p in segments)
             src, dst = ((fl.client, fl.server) if du_client
                         else (fl.server, fl.client))
             sp, dp = ((fl.cport, fl.sport) if du_client
                       else (fl.sport, fl.cport))
-            msgs.extend(parse_dns_over_tcp(t0, src, dst, sp, dp, flux, complet))
+            msgs.extend(parse_dns_over_tcp(premier.ts, src, dst, sp, dp, flux, complet,
+                                           tcp_ts_inherited=tcp_ts_inherited))
     # `orphelines` recueille les messages DNS lus mais rattachables a aucune
     # resolution. Les ignorer en silence faisait affirmer « le serveur ne
     # repond pas » alors que sa reponse etait dans la capture.
@@ -121,7 +123,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                                     orphelines=dns_orphelines)
     dns_verdicts = evaluate_dns(
         [compute_dns_signals(r, cap.t_fin_fiable) for r in resolutions],
-        dns_rules, lang)
+        dns_rules, lang, last_attempts=(r.t_last_attempt for r in resolutions))
     dns_links = link_flows(
         resolutions,
         [(i, s.server, s.t_first, s.client) for i, s in enumerate(signals)])
@@ -189,7 +191,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             return 2
 
     timeline = None
-    if args.events or args.syslog or args.audit:
+    if args.events or args.syslog or args.audit or args.changes:
         from .timeline import Timeline
         timeline = Timeline()
         # OSError attrape aussi : un chemin --events/--syslog invalide doit
@@ -253,6 +255,14 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 print(f"--audit {path}: {e}", file=sys.stderr)
                 return 2
             timeline.add_source(f"audit:{Path(path).name}", evs, st)
+        for path in args.changes:
+            from .sources import changes
+            try:
+                evs, st = changes.parse(path, lang)
+            except (ValueError, OSError) as e:
+                print(f"--changes: {e}", file=sys.stderr)
+                return 2
+            timeline.add_source(f"changes:{Path(path).name}", evs, st)
     # Balayages de ports : lus dans la CAPTURE, donc disponibles meme sans
     # aucune source de journaux. Quand il y en a un et qu'aucune source n'a ete
     # fournie, on cree la timeline pour lui : taire un scan present dans le
@@ -270,6 +280,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         # une ligne de comptabilite fausse a cote d'un fait vrai.
         timeline.events.extend(balayages)
         timeline.events.sort(key=lambda e: e.ts)
+    # Comparer les heures avant que la fenetre TCP retire les changements.
+    clock_mismatch = capture_clock_mismatch(cap, timeline)
     if timeline is not None:
         # Fenetre : les changements des 15 min qui precedent la capture ;
         # rien apres sa fin ne peut expliquer ce qu'elle contient.
@@ -286,7 +298,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                                dns_verdicts=dns_verdicts, dns_links=dns_links,
                                udp_verdicts=udp_verdicts,
                                dns_orphelines=len(dns_orphelines),
-                               dns_tcp_coupees=dns_tcp_coupees)
+                               dns_tcp_coupees=dns_tcp_coupees,
+                               clock_mismatch=clock_mismatch)
     if args.json:
         print(rapport_json)
     else:
@@ -295,7 +308,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                        dns_verdicts=dns_verdicts, dns_links=dns_links,
                        udp_verdicts=udp_verdicts,
                        dns_orphelines=len(dns_orphelines),
-                       dns_tcp_coupees=dns_tcp_coupees)
+                       dns_tcp_coupees=dns_tcp_coupees,
+                       clock_mismatch=clock_mismatch)
 
     if args.explain:
         from .explain import explain, ExplainUnavailable
@@ -524,6 +538,9 @@ def main(argv: list[str] | None = None) -> int:
                     help=t("help.syslog", hlang))
     pa.add_argument("--audit", action="append", default=[],
                     help=t("help.audit", hlang))
+    pa.add_argument("--changes", action="append", default=[],
+                    metavar=t("help.changes_metavar", hlang),
+                    help=t("help.changes", hlang))
     pa.add_argument("--syslog-tz", metavar=t("help.syslog_tz_metavar", hlang),
                     help=t("help.syslog_tz", hlang))
     pa.add_argument("--rules", action="append", default=[],

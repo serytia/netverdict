@@ -80,7 +80,9 @@ export NETVERDICT_LANG=fr                 # Windows: $env:NETVERDICT_LANG="fr"
 
 `--lang` translates verdict titles, evidence, suggested fixes, the timeline,
 most error messages, and the language requested from the model by `--explain`.
-Argparse's own `--help` text and the capture scripts stay in French. `--lang` beats `$NETVERDICT_LANG`, which beats the default.
+Set `NETVERDICT_LANG` to choose the language of the option descriptions in
+`--help`. The capture scripts stay in French. For analysis, `--lang` beats
+`$NETVERDICT_LANG`, which beats the default.
 
 What `--lang` deliberately never changes: the verdict tokens (`RESEAU`, `APP`,
 `OS`, `HOTE`, `AMBIGU`, `RAS`), `confidence` values and JSON keys. Those are
@@ -103,11 +105,50 @@ netverdict analyze capture.pcapng --json          # machine output
 netverdict analyze capture.pcapng --explain       # + narrative summary (Claude API)
 
 # Cross-reference with what changed in the infrastructure (timeline)
-netverdict analyze capture.pcapng --events events.xml --syslog fw01.log
+netverdict analyze capture.pcapng --events events.xml --syslog fw01.log --changes changes.jsonl
 #   --events : Windows events (.evtx with the [evtx] extra, or an XML export:
 #              wevtutil qe System /f:xml > events.xml)
 #   --syslog : flat syslog files (mixed RFC3164/RFC5424 accepted)
+#   --changes : dated infrastructure changes, in a JSON array or JSON Lines. Repeat for more files.
+```
 
+The tool that manages the infrastructure produces the file. netverdict reads
+it offline, with no connection to that tool and no credentials. Each record
+needs a `message` and a `ts` (ISO 8601 or Unix seconds). A time without an
+offset uses the analysis host's local timezone and is marked approximate.
+To read seven-digit timestamps from Microsoft Graph and Intune, netverdict
+accepts 1 to 9 fractional digits in the ISO time of day. It truncates to
+microseconds before applying the window, so `34.1234567` seconds becomes
+`34.123456`. A change can therefore appear to fall exactly at the end of
+the capture. UTC offsets with fractional seconds accept up to six digits.
+The message must contain text within the first 300 characters kept for the
+report. Use standard JSON numbers. A literal `NaN` or `Infinity` (including
+`-Infinity`) invalidates
+that JSON Lines record or the whole JSON array.
+Here is a two-line `changes.jsonl` export.
+
+```jsonl
+{"ts":"2026-12-06T09:30:00+01:00","message":"Firewall policy applied","source":"intune","host":"pc-17","category":"change","ident":"FW-12"}
+{"ts":"2026-12-06T08:31:00Z","message":"Spooler restarted","host":"pc-17","category":"service","severity":1}
+```
+
+The timeline window starts 15 minutes before the first TCP packet and ends
+at the last TCP packet. With no TCP packets, all imported times are kept.
+For each imported event and suspect, `source` names the producer and
+`source_file` identifies the input file in the read counts, for example
+`changes:changes.jsonl`. When names collide, the next file gets `#2`, then `#3`.
+
+A resolution can receive suspects only if each of its TCP messages (DNS
+query, retry or response) is the first DNS message in its direction on that
+connection. Of the data segments captured in that direction, the first in
+capture order must also have the lowest sequence number.
+
+Truncating the ISO timestamp and rounding both the capture and change times
+to floating-point seconds can hide a difference. At present-day dates, that
+difference is less than 1.25 microseconds. A change that then falls on the
+boundary is included.
+
+```
 # Timezone of RFC3164 lines (the format carries NONE). Required whenever the
 # syslog does not come from a machine set like the analysis host: otherwise
 # events shift out of the window, silently.
@@ -152,10 +193,11 @@ netverdict analyze capture.pcapng --events security.xml            # Windows (na
 # (service installed, firewall rule reloaded, switch to battery power...)
 # and flags those that closely precede the incident.
 #
-# Relevant changes are ALSO attached to the affected flow, inside its verdict
-# panel, under "Check first". A `*` marks a change type that can produce that
-# exact verdict (firewall rule -> NETWORK, service crash -> APP,
-# battery -> OS). It is a RANKING of suspects, never a causality conclusion:
+# Relevant changes appear under "Check these first" in the verdict panel for
+# each affected TCP flow, DNS resolution or UDP conversation.
+# A `*` marks a change type that can produce that exact verdict (firewall
+# rule -> NETWORK, service crash -> APP, battery -> OS).
+# It is a RANKING of suspects, never a causality conclusion:
 # unrelated changes stay listed, further down.
 
 # Assisted capture: traffic + host state in one go (admin/root console)
@@ -193,7 +235,7 @@ they are necessary and deliberate.
 report contains more than verdicts: IP addresses, ports, resolved DNS names,
 and — when host sources are used — process names, usernames, and **the
 message body of every timeline entry** you passed with `--events` /
-`--syslog` / `--audit`. See [SECURITY.md](https://github.com/serytia/netverdict/blob/main/SECURITY.md).
+`--syslog` / `--audit` / `--changes`. See [SECURITY.md](https://github.com/serytia/netverdict/blob/main/SECURITY.md).
 
 ## How it works
 

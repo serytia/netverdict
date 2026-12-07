@@ -142,6 +142,9 @@ class DnsMsg:
     # Message lu sur TCP/53 et non en datagramme : c'est le repli obligatoire
     # apres une reponse tronquee, et son ABOUTISSEMENT devient alors visible.
     over_tcp: bool = False
+    # Le message suit le premier de son sens, ou le segment qui donne ts
+    # n'est pas celui qui commence le flux reassemble.
+    tcp_ts_inherited: bool = field(default=False, repr=False, compare=False)
 
 
 def _read_question(buf: bytes) -> tuple[Optional[str], Optional[int]]:
@@ -287,12 +290,15 @@ def reassemble_stream(segments: Iterable[tuple[int, bytes]]) -> tuple[bytes, boo
 
 
 def parse_dns_over_tcp(ts: float, src: str, dst: str, sport: int, dport: int,
-                       stream: bytes, complet: bool = True) -> list[DnsMsg]:
+                       stream: bytes, complet: bool = True, *,
+                       tcp_ts_inherited: bool = False) -> list[DnsMsg]:
     """Messages DNS d'un flux TCP/53 (RFC 1035 §4.2.2 : chaque message est
     precede de sa longueur sur deux octets).
 
     Un flux peut en porter plusieurs (pipelining, transfert de zone). Le
-    dernier message incomplet est ignore plutot que devine."""
+    dernier message incomplet est ignore plutot que devine.
+    Si le premier segment capture ne correspond pas au debut reassemble,
+    `tcp_ts_inherited` marque aussi le premier message de ce sens."""
     out: list[DnsMsg] = []
     pos = 0
     while pos + 2 <= len(stream):
@@ -313,6 +319,7 @@ def parse_dns_over_tcp(ts: float, src: str, dst: str, sport: int, dport: int,
                 msg.answers = []
                 msg.answers_readable = False
             msg.over_tcp = True
+            msg.tcp_ts_inherited = tcp_ts_inherited or bool(out)
             out.append(msg)
     return out
 
@@ -762,9 +769,13 @@ class DnsSignals:
     # et `qtype` vaut « ? ». `qtype` vaut aussi « ? » quand le nom est entier
     # et que la capture n'a coupe que le type.
     qname_truncated: bool = False
+    # Reserve a la correlation. Le contrat public des signaux reste identique.
+    tcp_ts_inherited: bool = field(default=False, repr=False, compare=False)
 
     def as_dict(self) -> dict:
-        return asdict(self)
+        signals = asdict(self)
+        del signals["tcp_ts_inherited"]
+        return signals
 
 
 def compute_dns_signals(res: DnsResolution,
@@ -806,6 +817,8 @@ def compute_dns_signals(res: DnsResolution,
         answered=rep is not None,
         latency_ms=latence,
         t_first=res.t_first,
+        tcp_ts_inherited=(any(m.tcp_ts_inherited for m in res.attempts)
+                          or (rep is not None and rep.tcp_ts_inherited)),
         observed_ms=observe,
         capture_ends_first=res.capture_ends_first,
         rcode=rep.rcode if rep is not None else None,

@@ -228,6 +228,12 @@ STRINGS: dict[str, dict[str, str]] = {
               "reconstructed (unreadable queries, or answers whose query "
               "predates the capture)",
     },
+    "report.clock_warning": {
+        "fr": "Capture et changements à plus de 24 h d'écart. "
+              "Aucun de ces changements d'infrastructure ne peut être rattaché.",
+        "en": "Capture and changes are over 24 hours apart. "
+              "None of these infrastructure changes can be linked.",
+    },
     "report.warn_horodatage": {
         "fr": "attention : le dernier paquet est date {ecart} s apres le "
               "precedent — horloge d'equipement, capture concatenee ou epoch "
@@ -385,6 +391,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "en": "no infrastructure changes detected in the window — the sources "
               "provided do not explain the incident by a recent change",
     },
+    "timeline.no_usable_entries": {
+        "fr": "aucune entree exploitable dans les sources fournies",
+        "en": "no usable entries in the supplied sources",
+    },
+    "timeline.no_change_retained": {
+        "fr": "aucun changement d'infrastructure retenu parmi les entrees lues",
+        "en": "no infrastructure changes retained from the parsed entries",
+    },
     "timeline.precedes": {
         "fr": "  << precede l'incident de {delta:.0f}s",
         "en": "  << precedes the incident by {delta:.0f}s",
@@ -490,6 +504,14 @@ STRINGS: dict[str, dict[str, str]] = {
     "correlate.during_flow": {
         "fr": "pendant le flux",
         "en": "during the flow",
+    },
+    "correlate.before_transaction": {
+        "fr": "avant la transaction",
+        "en": "before the transaction",
+    },
+    "correlate.during_transaction": {
+        "fr": "pendant la transaction",
+        "en": "during the transaction",
     },
     "correlate.before_flow": {
         "fr": "avant le flux",
@@ -684,7 +706,21 @@ STRINGS: dict[str, dict[str, str]] = {
               "permissions (often 0640 root:adm on /var/log/audit/audit.log).",
     },
 
+    # ------------------------------------------------- sources/changes.py
+    "err.changes_unreadable": {
+        "fr": "Fichier de changements illisible ({path}) : {e}",
+        "en": "Cannot read changes file ({path}): {e}",
+    },
+
     # --- Avertissements de parseur, affiches en evidence dans le rapport ---
+    "note.changes_no_usable_entries": {
+        "fr": "Toutes les entrees de ce fichier ont ete rejetees.",
+        "en": "All entries in this file were rejected.",
+    },
+    "note.changes_unknown_category": {
+        "fr": "Entrees de categorie inconnue classees en info : {n}.",
+        "en": "Entries with an unknown category classified as info: {n}.",
+    },
     "note.evtx_empty": {
         "fr": "aucun evenement lu dans ce fichier. S'il ne devait pas etre "
               "vide : verifier l'export (canal, filtre de date, droits) — pour "
@@ -913,6 +949,13 @@ STRINGS: dict[str, dict[str, str]] = {
               "finds the process behind a flow even once it is dead (the "
               "Linux counterpart of Sysmon)",
     },
+    "help.changes": {
+        "fr": "Changements d'infrastructure dates, tableau JSON ou JSON Lines "
+              "(cumulable)",
+        "en": "Dated infrastructure changes, JSON array or JSON Lines "
+              "(repeatable)",
+    },
+    "help.changes_metavar": {"fr": "FICHIER", "en": "FILE"},
     "help.syslog_tz": {
         "fr": "Fuseau des lignes RFC3164 (sans fuseau dans le format) : UTC, "
               "un decalage fixe (+02:00) ou un nom IANA (Europe/Paris). Par "

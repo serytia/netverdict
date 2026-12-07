@@ -74,11 +74,53 @@ netverdict analyze capture.pcapng --json          # sortie machine
 netverdict analyze capture.pcapng --explain       # + synthese narrative (API Claude)
 
 # v1.1 : croiser avec ce qui a change dans l'infra (timeline)
-netverdict analyze capture.pcapng --events events.xml --syslog fw01.log
+netverdict analyze capture.pcapng --events events.xml --syslog fw01.log --changes changements.jsonl
 #   --events : events Windows (.evtx avec l'extra [evtx], ou export XML :
 #              wevtutil qe System /f:xml > events.xml)
 #   --syslog : fichiers syslog plats (RFC3164/RFC5424 melanges acceptes)
+#   --changes : changements d'infra dates, en tableau JSON ou JSON Lines. Repeter pour plusieurs fichiers.
+```
 
+L'outil qui connait l'infra produit le fichier. Pour le lire, netverdict ne
+se connecte a rien et ne demande aucun identifiant. Chaque objet porte un
+`message` et un `ts` (ISO 8601 ou secondes Unix). Une heure sans fuseau est
+lue dans le fuseau du poste d'analyse et signalee comme approximative.
+Pour lire les exports Microsoft Graph et Intune a sept decimales, le lecteur
+accepte de 1 a 9 chiffres dans la fraction de seconde de l'heure ISO.
+Il tronque a la microseconde avant le fenetrage. Ainsi, `34.1234567` secondes
+deviennent `34.123456`. Un changement peut ainsi figurer sur la borne
+de fin de la capture. Un decalage UTC avec une fraction de seconde
+accepte jusqu'a six chiffres.
+Le message doit contenir du texte dans les 300 premiers caracteres conserves
+pour le rapport.
+Utiliser des nombres JSON standard. Un litteral `NaN`, `Infinity` ou
+`-Infinity` invalide la ligne en JSON Lines ou le tableau JSON entier.
+Voici un export `changements.jsonl` de deux lignes.
+
+```jsonl
+{"ts":"2026-12-06T09:30:00+01:00","message":"Strategie pare-feu appliquee","source":"intune","host":"pc-17","category":"change","ident":"FW-12"}
+{"ts":"2026-12-06T08:31:00Z","message":"Spouleur redemarre","host":"pc-17","category":"service","severity":1}
+```
+
+La fenetre commence 15 minutes avant le premier paquet TCP et se termine au
+dernier paquet TCP. Sans paquet TCP, toutes les dates importees sont conservees.
+Pour chaque evenement ou suspect importe, `source` nomme le producteur et
+`source_file` designe le fichier dans les compteurs, par exemple
+`changes:changements.jsonl`. En cas de collision, les fichiers suivants
+recoivent le suffixe `#2`, puis `#3`.
+
+Une resolution peut recevoir des suspects seulement si chacun de ses
+messages DNS sur TCP (question, nouvelle tentative ou reponse) est le
+premier de son sens sur la connexion. Parmi les segments de donnees
+captures dans ce sens, le premier dans l'ordre de capture doit aussi
+porter le plus petit numero de sequence.
+
+La troncature de l'heure ISO et l'arrondi des heures de capture et de
+changement en secondes flottantes peuvent masquer un ecart. Cet ecart est
+de moins de 1,25 microseconde aux dates actuelles. Un changement qui
+tombe alors sur la borne est inclus.
+
+```
 # Fuseau des lignes RFC3164 (le format n'en porte AUCUN). A donner des que le
 # syslog ne vient pas d'une machine reglee comme le poste d'analyse : sinon les
 # evenements se decalent et sortent de la fenetre, en silence.
@@ -124,8 +166,8 @@ netverdict analyze capture.pcapng --events security.xml            # Windows (WF
 # (service installe, regle firewall rechargee, passage sur batterie...)
 # et marque ceux qui precedent l'incident de peu.
 #
-# v1.2 : les changements pertinents sont AUSSI rattaches au flux concerne,
-# directement dans son panneau de verdict, sous « A verifier en premier ».
+# Les changements pertinents figurent sous « A verifier en premier » dans le
+# panneau de chaque flux TCP, resolution DNS ou conversation UDP en defaut.
 # Un `*` signale un type de changement pouvant produire ce verdict precis
 # (regle firewall -> RESEAU, crash de service -> APP, batterie -> OS).
 # C'est un CLASSEMENT de suspects, jamais une conclusion de causalite : les
@@ -147,9 +189,10 @@ Code retour : `0` = rien d'anormal, `1` = au moins un verdict, `2` = erreur.
 
 ### Langue de la sortie
 
-`--lang {fr,en}` traduit **tout ce qu'un humain lit** : titres de verdict,
-preuves, pistes de correction, timeline, `--help`, messages d'erreur, et la
-langue demandee au modele par `--explain`. **Depuis 0.7.0 le defaut est `en`**
+`--lang {fr,en}` choisit la langue des verdicts, des preuves, des pistes de
+correction, de la timeline, des messages d'erreur et de la synthese
+`--explain`. Les descriptions des options de
+`--help` suivent `NETVERDICT_LANG`. **Depuis 0.7.0 le defaut est `en`**
 (l'outil est sur PyPI, son public est international) : les francophones passent
 `--lang fr` ou exportent `NETVERDICT_LANG=fr` une fois pour toutes. `--lang`
 prime sur `$NETVERDICT_LANG`, qui prime sur le defaut.
@@ -194,7 +237,7 @@ L'option `--explain` n'envoie jamais le pcap. Elle envoie en revanche le
 rapport JSON, et celui-ci contient plus que des verdicts : adresses IP, ports,
 noms DNS resolus, et — quand des sources hote sont fournies — noms de process,
 noms d'utilisateurs, ainsi que **le corps de chaque ligne de journal** passee
-par `--events` / `--syslog` / `--audit`. Voir
+par `--events` / `--syslog` / `--audit` / `--changes`. Voir
 [SECURITY.md](https://github.com/serytia/netverdict/blob/main/SECURITY.md).
 
 ## DNS : le temps que le TCP ne peut pas montrer

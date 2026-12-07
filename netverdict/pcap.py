@@ -305,6 +305,8 @@ class Capture:
     # annees, et toute duree calculee contre elle devenait absurde - « aucune
     # reponse en 31536000000 ms » (revue du 16/08/2026).
     t_avant_dernier: Optional[float] = None
+    # Minimum tous protocoles, y compris si les trames sont desordonnees.
+    t_first_seen: Optional[float] = None
 
     @property
     def t_first(self) -> Optional[float]:
@@ -651,9 +653,10 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
 
         for ts, buf in reader:
             st.total += 1
-            # Un max, pas le dernier vu : un pcap issu d'un mergecap n'est pas
-            # forcement dans l'ordre (c'est deja pourquoi les listes sont
-            # triees plus bas).
+            # Un pcap issu d'un mergecap peut etre desordonne. Conserver ses
+            # bornes temporelles quel que soit l'ordre de lecture.
+            if cap.t_first_seen is None or ts < cap.t_first_seen:
+                cap.t_first_seen = float(ts)
             if cap.t_last_seen is None or ts > cap.t_last_seen:
                 cap.t_avant_dernier = cap.t_last_seen
                 cap.t_last_seen = float(ts)
