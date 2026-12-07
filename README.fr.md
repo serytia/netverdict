@@ -155,8 +155,8 @@ netverdict analyze capture.pcapng --events security.xml            # Windows (WF
 # (service installe, regle firewall rechargee, passage sur batterie...)
 # et marque ceux qui precedent l'incident de peu.
 #
-# v1.2 : les changements pertinents sont AUSSI rattaches au flux concerne,
-# directement dans son panneau de verdict, sous « A verifier en premier ».
+# Les changements pertinents figurent sous « A verifier en premier » dans le
+# panneau de chaque flux TCP, resolution DNS ou conversation UDP en defaut.
 # Un `*` signale un type de changement pouvant produire ce verdict precis
 # (regle firewall -> RESEAU, crash de service -> APP, batterie -> OS).
 # C'est un CLASSEMENT de suspects, jamais une conclusion de causalite : les

@@ -184,10 +184,11 @@ netverdict analyze capture.pcapng --events security.xml            # Windows (na
 # (service installed, firewall rule reloaded, switch to battery power...)
 # and flags those that closely precede the incident.
 #
-# Relevant changes are ALSO attached to the affected flow, inside its verdict
-# panel, under "Check first". A `*` marks a change type that can produce that
-# exact verdict (firewall rule -> NETWORK, service crash -> APP,
-# battery -> OS). It is a RANKING of suspects, never a causality conclusion:
+# Relevant changes appear under "Check these first" in the verdict panel for
+# each affected TCP flow, DNS resolution or UDP conversation.
+# A `*` marks a change type that can produce that exact verdict (firewall
+# rule -> NETWORK, service crash -> APP, battery -> OS).
+# It is a RANKING of suspects, never a causality conclusion:
 # unrelated changes stay listed, further down.
 
 # Assisted capture: traffic + host state in one go (admin/root console)
