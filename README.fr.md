@@ -120,6 +120,12 @@ changement en secondes flottantes peuvent masquer un ecart. Cet ecart est
 de moins de 1,25 microseconde aux dates actuelles. Un changement qui
 tombe alors sur la borne est inclus.
 
+Si le changement d'infrastructure le plus proche de la capture en est separe
+de plus de 24 h, le rapport le dit en une ligne, et le JSON porte la cle
+`clock_warning`. Les heures de la capture et celles des changements ne se
+recouvrent pas, par exemple pour une trace datee depuis le demarrage d'une
+VM : aucun de ces changements ne peut etre rattache.
+
 ```
 # Fuseau des lignes RFC3164 (le format n'en porte AUCUN). A donner des que le
 # syslog ne vient pas d'une machine reglee comme le poste d'analyse : sinon les
@@ -696,6 +702,20 @@ imagine ; l'execution reelle decrit celui qui existe.
   (`Europe/Paris`), qui gere l'heure d'ete. Sur une heure ambigue (celle qui
   existe deux fois lors du retour a l'heure d'hiver), la premiere occurrence
   est retenue.
+- **Changements et transactions DNS ou UDP.** La fenetre des changements
+  reste bornee par les paquets TCP de la capture (15 min avant le premier,
+  jusqu'au dernier). Dans une capture qui melange TCP et DNS ou UDP, un
+  changement hors de cette fenetre n'est pas rattache, meme s'il precede une
+  transaction DNS ou UDP.
+- **Strategie appliquee avec retard.** Un suspect est cherche jusqu'a 300 s
+  avant le debut d'une transaction. Une strategie Intune modifiee plus tot
+  n'est pas rattachee, meme si le poste ne l'a appliquee qu'ensuite.
+- **Repere « precede l'incident ».** Dans la chronologie, il reste fonde sur
+  le premier flux TCP en defaut, pas sur une resolution DNS ni sur une
+  conversation UDP.
+- **Avertissement d'horloge.** Il compare les changements a la premiere et a
+  la derniere trame vues. Une trame aberrante, datee loin dans le futur, peut
+  le faire taire.
 
 ## Roadmap
 
@@ -742,8 +762,9 @@ netverdict analyze loss.pcap --syslog central.log --syslog-tz UTC
   (« ... pendant le scan (heure source approximative) ») : un chevauchement lu
   sur une heure devinee est une coincidence probable, pas une mesure.
 
-Ni l'un ni l'autre n'est un verdict. Ce sont des suspects rattaches aux flux
-qu'ils pourraient plausiblement expliquer, et un scan termine avant le debut des
+Ni l'un ni l'autre n'est un verdict. Ce sont des suspects rattaches aux flux,
+aux resolutions DNS et aux conversations UDP qu'ils pourraient plausiblement
+expliquer, et un scan termine avant le debut des
 ennuis est exactement ce que le rapport sert a montrer. Pour rejouer la demo avec
 une rafale dans le corpus : `python lab/gen_syslog_corpus.py --burst
 app-billing:900:-180` (desactivee par defaut).
