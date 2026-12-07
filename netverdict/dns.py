@@ -142,6 +142,8 @@ class DnsMsg:
     # Message lu sur TCP/53 et non en datagramme : c'est le repli obligatoire
     # apres une reponse tronquee, et son ABOUTISSEMENT devient alors visible.
     over_tcp: bool = False
+    # Sur TCP, tout message suivant le premier de son sens en reprend l'heure.
+    tcp_ts_inherited: bool = field(default=False, repr=False, compare=False)
 
 
 def _read_question(buf: bytes) -> tuple[Optional[str], Optional[int]]:
@@ -313,6 +315,7 @@ def parse_dns_over_tcp(ts: float, src: str, dst: str, sport: int, dport: int,
                 msg.answers = []
                 msg.answers_readable = False
             msg.over_tcp = True
+            msg.tcp_ts_inherited = bool(out)
             out.append(msg)
     return out
 
@@ -762,9 +765,13 @@ class DnsSignals:
     # et `qtype` vaut « ? ». `qtype` vaut aussi « ? » quand le nom est entier
     # et que la capture n'a coupe que le type.
     qname_truncated: bool = False
+    # Reserve a la correlation. Le contrat public des signaux reste identique.
+    tcp_ts_inherited: bool = field(default=False, repr=False, compare=False)
 
     def as_dict(self) -> dict:
-        return asdict(self)
+        signals = asdict(self)
+        del signals["tcp_ts_inherited"]
+        return signals
 
 
 def compute_dns_signals(res: DnsResolution,
@@ -806,6 +813,8 @@ def compute_dns_signals(res: DnsResolution,
         answered=rep is not None,
         latency_ms=latence,
         t_first=res.t_first,
+        tcp_ts_inherited=(any(m.tcp_ts_inherited for m in res.attempts)
+                          or (rep is not None and rep.tcp_ts_inherited)),
         observed_ms=observe,
         capture_ends_first=res.capture_ends_first,
         rcode=rep.rcode if rep is not None else None,

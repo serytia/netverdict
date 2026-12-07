@@ -229,8 +229,10 @@ STRINGS: dict[str, dict[str, str]] = {
               "predates the capture)",
     },
     "report.clock_warning": {
-        "fr": "Capture et changements à plus de 24 h d'écart. Aucun rattachement possible.",
-        "en": "Capture and changes are over 24 hours apart. No change can be linked.",
+        "fr": "Capture et changements à plus de 24 h d'écart. "
+              "Aucun de ces changements d'infrastructure ne peut être rattaché.",
+        "en": "Capture and changes are over 24 hours apart. "
+              "None of these infrastructure changes can be linked.",
     },
     "report.warn_horodatage": {
         "fr": "attention : le dernier paquet est date {ecart} s apres le "

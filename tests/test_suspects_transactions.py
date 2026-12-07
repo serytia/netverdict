@@ -21,6 +21,7 @@ from netverdict.timeline import SourceStats, Timeline, TimelineEvent
 from netverdict.udp import UdpSignals
 from test_dns import (CLIENT as DNS_CLIENT, RESOLVER, _ecrire_pcap, _eth_ip, _tcp,
                       _udp53, _verdict, msg)
+from test_dns_tcp_coupe import _connexion4, _dns, _tcp_dns
 from test_scan import _balayage
 from test_udp import CLIENT, SERVEUR, icmp_pour_udp, udp, verdicts
 
@@ -86,6 +87,52 @@ def test_dns_muette_appel_direct_derniere_tentative_absente_ou_a_zero():
     assert [s.event.ts for s in correlation.suspects_for_dns(dv, tl)] == [-1]
     date = replace(dv, t_last_attempt=0.0)
     assert [s.event.ts for s in correlation.suspects_for_dns(date, tl)] == [-1, 0]
+
+
+def _rapport_dns_tcp(tmp_path, capsys, echanges):
+    debut = echanges[0][0]
+    heures = [debut - 1, debut - 0.875, debut - 0.75]  # ouverture TCP
+    messages = []
+    for ts, txid, nom, rcode in echanges:
+        question = _tcp_dns(_dns(txid, nom))
+        reponse = _tcp_dns(_dns(txid, nom, reponse=True, rcode=rcode,
+                                adresse="192.0.2.1" if rcode == 0 else None))
+        messages.append((question, [reponse]))
+        heures.extend([ts, ts + 0.25, ts + 0.375])  # question, reponse, ACK
+    fin = echanges[-1][0] + 1
+    heures.extend([fin, fin + 0.125, fin + 0.25])
+    trames = _connexion4(messages, fin_a=fin)
+    capture = _ecrire_pcap(tmp_path / "dns-tcp.pcap", [
+        (ts, paquet) for ts, (_, paquet) in zip(heures, trames, strict=True)])
+    dates = [("trop-ancien", 705), ("borne-300", 710), ("avant", 1000.125),
+             ("reponse", 1010.25), ("apres", 1010.5)]
+    changes = tmp_path / "dates.json"
+    changes.write_text(json.dumps([{"ts": ts, "ident": nom, "message": nom}
+                                   for nom, ts in dates]), encoding="utf-8")
+    assert main(["analyze", str(capture), "--changes", str(changes), "--json"]) == 1
+    rapport = json.loads(capsys.readouterr().out)
+    assert len(rapport["flows"]) == 1
+    assert rapport["stats"]["dns_tcp_cut"] == 0
+    assert [(e["ident"], e["ts"]) for e in rapport["timeline"]["events"]] == dates
+    assert all("tcp_ts_inherited" not in row["signals"] for row in rapport["dns"])
+    return rapport["dns"]
+
+
+def test_dns_tcp_deux_questions_sur_la_meme_connexion(tmp_path, capsys):
+    premier, second = _rapport_dns_tcp(tmp_path, capsys, [
+        (1000, 1, "premier.example", 0), (1010, 2, "second.example", 2)])
+    assert (premier["qname"], premier["matches"][0]["rule"]) == ("premier.example", "dns-clean")
+    assert (second["qname"], second["matches"][0]["rule"]) == ("second.example", "dns-servfail")
+    assert second["signals"]["t_first"] == 1000  # heure heritee du premier message
+    assert "suspects" not in premier and "suspects" not in second
+
+
+def test_dns_tcp_echange_unique_sur_connexion_neuve(tmp_path, capsys):
+    seul, = _rapport_dns_tcp(tmp_path, capsys, [(1010, 2, "second.example", 2)])
+    assert seul["matches"][0]["rule"] == "dns-servfail"
+    assert seul["signals"]["t_first"] == 1010
+    assert [(s["ident"], s["delay_s"], s["during_flow"]) for s in seul["suspects"]] == [
+        ("reponse", -0.25, True), ("avant", 9.875, False), ("borne-300", 300, False)]
 
 
 def test_udp_fin_au_dernier_datagramme_et_delai_signe(udp_app):
@@ -261,9 +308,14 @@ def test_double_verdict_dns_udp_sur_le_port_53(tmp_path, capsys):
     ([-86400.25, 87000.25], True), ([-86400], False), ([87000], False),
     ([599, 87001], False), ([], False),
 ])
-@pytest.mark.parametrize("lang", ["fr", "en"])
+@pytest.mark.parametrize(("lang", "message"), [
+    ("fr", "Capture et changements à plus de 24 h d'écart. "
+           "Aucun de ces changements d'infrastructure ne peut être rattaché."),
+    ("en", "Capture and changes are over 24 hours apart. "
+           "None of these infrastructure changes can be linked."),
+])
 def test_horloge_compare_le_changement_le_plus_proche_avant_fenetrage(
-        tmp_path, capsys, monkeypatch, dates, avertir, lang):
+        tmp_path, capsys, monkeypatch, dates, avertir, lang, message):
     monkeypatch.setenv("COLUMNS", "160")
     # La capture va de 0 a 600, en desordre sur disque. Le seul TCP est a 10.
     capture = _ecrire_pcap(tmp_path / "horloges.pcap", [
@@ -279,8 +331,6 @@ def test_horloge_compare_le_changement_le_plus_proche_avant_fenetrage(
     assert main([*args, "--json"]) == 1
     report = json.loads(capsys.readouterr().out)
     assert [e["message"] for e in report["timeline"]["events"]] == ["Context"]
-    message = t("report.clock_warning", lang)
-    assert "\n" not in message and "24" in message
     if avertir:
         assert report["clock_warning"] == message
     else:

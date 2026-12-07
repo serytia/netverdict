@@ -109,6 +109,14 @@ Pour chaque evenement ou suspect importe, `source` nomme le producteur et
 `changes:changements.jsonl`. En cas de collision, les fichiers suivants
 recoivent le suffixe `#2`, puis `#3`.
 
+Sur une connexion TCP, seul le premier message DNS de chaque sens porte
+sa propre heure. Si une question, une nouvelle tentative ou la reponse
+suit un autre message du meme sens, la resolution ne recoit aucun suspect.
+
+Pour les suspects, les bornes sont comparees a la microseconde pres. Deux
+instants distants de moins d'une microseconde peuvent se confondre. Un
+changement qui tombe alors sur la borne est inclus.
+
 ```
 # Fuseau des lignes RFC3164 (le format n'en porte AUCUN). A donner des que le
 # syslog ne vient pas d'une machine reglee comme le poste d'analyse : sinon les

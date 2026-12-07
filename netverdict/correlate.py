@@ -193,6 +193,8 @@ def suspects_for_dns(dv: DnsVerdict, timeline: Optional[Timeline],
                      limit: int = MAX_SUSPECTS_PER_FLOW) -> list[Suspect]:
     """Une resolution muette se termine a sa derniere tentative observee."""
     s = dv.signals
+    if s.tcp_ts_inherited:
+        return []
     if s.answered:
         end = s.t_first + s.observed_ms / 1000
     else:

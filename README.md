@@ -139,6 +139,14 @@ For each imported event and suspect, `source` names the producer and
 `source_file` identifies the input file in the read counts, for example
 `changes:changes.jsonl`. When names collide, the next file gets `#2`, then `#3`.
 
+On a TCP connection, only the first DNS message in each direction has its
+own timestamp. If a query, retry or response follows another message in
+the same direction, the resolution receives no suspects.
+
+Suspect window boundaries are compared to microsecond precision. Two
+timestamps less than a microsecond apart can compare equal. A change that
+then falls on the boundary is included.
+
 ```
 # Timezone of RFC3164 lines (the format carries NONE). Required whenever the
 # syslog does not come from a machine set like the analysis host: otherwise
