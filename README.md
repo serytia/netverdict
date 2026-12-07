@@ -119,9 +119,8 @@ offset uses the analysis host's local timezone and is marked approximate.
 To read seven-digit timestamps from Microsoft Graph and Intune, netverdict
 accepts 1 to 9 fractional digits in the ISO time of day. It truncates to
 microseconds before applying the window, so `34.1234567` seconds becomes
-`34.123456`. A change less than one microsecond after the capture ends can
-therefore fall on the boundary. UTC offsets with fractional seconds accept
-up to six digits.
+`34.123456`. A change can therefore appear to fall exactly at the end of
+the capture. UTC offsets with fractional seconds accept up to six digits.
 The message must contain text within the first 300 characters kept for the
 report. Use standard JSON numbers. A literal `NaN` or `Infinity` (including
 `-Infinity`) invalidates
@@ -139,13 +138,15 @@ For each imported event and suspect, `source` names the producer and
 `source_file` identifies the input file in the read counts, for example
 `changes:changes.jsonl`. When names collide, the next file gets `#2`, then `#3`.
 
-On a TCP connection, only the first DNS message in each direction has its
-own timestamp. If a query, retry or response follows another message in
-the same direction, the resolution receives no suspects.
+A resolution can receive suspects only if each of its TCP messages (DNS
+query, retry or response) is the first DNS message in its direction on that
+connection. Of the data segments captured in that direction, the first in
+capture order must also have the lowest sequence number.
 
-Suspect window boundaries are compared to microsecond precision. Two
-timestamps less than a microsecond apart can compare equal. A change that
-then falls on the boundary is included.
+Truncating the ISO timestamp and rounding both the capture and change times
+to floating-point seconds can hide a difference. At present-day dates, that
+difference is less than 1.25 microseconds. A change that then falls on the
+boundary is included.
 
 ```
 # Timezone of RFC3164 lines (the format carries NONE). Required whenever the

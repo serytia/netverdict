@@ -88,9 +88,9 @@ lue dans le fuseau du poste d'analyse et signalee comme approximative.
 Pour lire les exports Microsoft Graph et Intune a sept decimales, le lecteur
 accepte de 1 a 9 chiffres dans la fraction de seconde de l'heure ISO.
 Il tronque a la microseconde avant le fenetrage. Ainsi, `34.1234567` secondes
-deviennent `34.123456`. Un changement survenu moins d'une microseconde
-apres la fin de la capture peut ainsi figurer sur la borne. Un decalage UTC
-avec une fraction de seconde accepte jusqu'a six chiffres.
+deviennent `34.123456`. Un changement peut ainsi figurer sur la borne
+de fin de la capture. Un decalage UTC avec une fraction de seconde
+accepte jusqu'a six chiffres.
 Le message doit contenir du texte dans les 300 premiers caracteres conserves
 pour le rapport.
 Utiliser des nombres JSON standard. Un litteral `NaN`, `Infinity` ou
@@ -109,13 +109,16 @@ Pour chaque evenement ou suspect importe, `source` nomme le producteur et
 `changes:changements.jsonl`. En cas de collision, les fichiers suivants
 recoivent le suffixe `#2`, puis `#3`.
 
-Sur une connexion TCP, seul le premier message DNS de chaque sens porte
-sa propre heure. Si une question, une nouvelle tentative ou la reponse
-suit un autre message du meme sens, la resolution ne recoit aucun suspect.
+Une resolution peut recevoir des suspects seulement si chacun de ses
+messages DNS sur TCP (question, nouvelle tentative ou reponse) est le
+premier de son sens sur la connexion. Parmi les segments de donnees
+captures dans ce sens, le premier dans l'ordre de capture doit aussi
+porter le plus petit numero de sequence.
 
-Pour les suspects, les bornes sont comparees a la microseconde pres. Deux
-instants distants de moins d'une microseconde peuvent se confondre. Un
-changement qui tombe alors sur la borne est inclus.
+La troncature de l'heure ISO et l'arrondi des heures de capture et de
+changement en secondes flottantes peuvent masquer un ecart. Cet ecart est
+de moins de 1,25 microseconde aux dates actuelles. Un changement qui
+tombe alors sur la borne est inclus.
 
 ```
 # Fuseau des lignes RFC3164 (le format n'en porte AUCUN). A donner des que le

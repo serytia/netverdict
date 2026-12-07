@@ -97,18 +97,20 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 MAX_TCP_PAYLOAD_KEPT) for du_client in (True, False)):
             dns_tcp_coupees += 1
         for du_client in (True, False):
-            segs = [(op.pkt.seq, op.pkt.payload) for op in fl.pkts
-                    if op.from_client is du_client and op.pkt.payload]
-            if not segs:
+            segments = [op.pkt for op in fl.pkts
+                        if op.from_client is du_client and op.pkt.payload]
+            if not segments:
                 continue
-            flux, complet = reassemble_stream(segs)
-            t0 = next(op.pkt.ts for op in fl.pkts
-                      if op.from_client is du_client and op.pkt.payload)
+            premier = segments[0]
+            flux, complet = reassemble_stream((p.seq, p.payload) for p in segments)
+            # Le flux reassemble commence a la sequence minimale, meme si elle arrive plus tard.
+            tcp_ts_inherited = premier.seq != min(p.seq for p in segments)
             src, dst = ((fl.client, fl.server) if du_client
                         else (fl.server, fl.client))
             sp, dp = ((fl.cport, fl.sport) if du_client
                       else (fl.sport, fl.cport))
-            msgs.extend(parse_dns_over_tcp(t0, src, dst, sp, dp, flux, complet))
+            msgs.extend(parse_dns_over_tcp(premier.ts, src, dst, sp, dp, flux, complet,
+                                           tcp_ts_inherited=tcp_ts_inherited))
     # `orphelines` recueille les messages DNS lus mais rattachables a aucune
     # resolution. Les ignorer en silence faisait affirmer « le serveur ne
     # repond pas » alors que sa reponse etait dans la capture.

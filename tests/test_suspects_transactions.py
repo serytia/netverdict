@@ -7,6 +7,7 @@ from datetime import datetime
 
 import dpkt
 import pytest
+from dpkt.tcp import TH_ACK, TH_PUSH, TH_SYN
 from rich.console import Console
 
 from netverdict import correlate as correlation
@@ -102,10 +103,14 @@ def _rapport_dns_tcp(tmp_path, capsys, echanges):
     fin = echanges[-1][0] + 1
     heures.extend([fin, fin + 0.125, fin + 0.25])
     trames = _connexion4(messages, fin_a=fin)
-    capture = _ecrire_pcap(tmp_path / "dns-tcp.pcap", [
-        (ts, paquet) for ts, (_, paquet) in zip(heures, trames, strict=True)])
+    trames_datees = [(ts, paquet) for ts, (_, paquet) in zip(heures, trames, strict=True)]
     dates = [("trop-ancien", 705), ("borne-300", 710), ("avant", 1000.125),
              ("reponse", 1010.25), ("apres", 1010.5)]
+    return _analyse_dns_tcp(tmp_path, capsys, trames_datees, dates)
+
+
+def _analyse_dns_tcp(tmp_path, capsys, trames, dates):
+    capture = _ecrire_pcap(tmp_path / "dns-tcp.pcap", trames)
     changes = tmp_path / "dates.json"
     changes.write_text(json.dumps([{"ts": ts, "ident": nom, "message": nom}
                                    for nom, ts in dates]), encoding="utf-8")
@@ -133,6 +138,31 @@ def test_dns_tcp_echange_unique_sur_connexion_neuve(tmp_path, capsys):
     assert seul["signals"]["t_first"] == 1010
     assert [(s["ident"], s["delay_s"], s["during_flow"]) for s in seul["suspects"]] == [
         ("reponse", -0.25, True), ("avant", 9.875, False), ("borne-300", 300, False)]
+
+
+def test_dns_tcp_premier_segment_capture_hors_ordre(tmp_path, capsys):
+    qa = _tcp_dns(_dns(1, "a.example"))
+    qb = _tcp_dns(_dns(2, "b.example"))
+    ra = _tcp_dns(_dns(1, "a.example", reponse=True, rcode=2))
+    vers_dns = (DNS_CLIENT, RESOLVER, 54321, 53)
+    vers_client = (RESOLVER, DNS_CLIENT, 53, 54321)
+    seq_a, seq_reponse = 1001, 5001
+    seq_b = seq_a + len(qa)
+    fin_client = seq_b + len(qb)
+    donnees = TH_ACK | TH_PUSH
+    trames = [
+        _tcp(999, *vers_dns, TH_SYN, seq_a - 1, 0),
+        _tcp(999.125, *vers_client, TH_SYN | TH_ACK, seq_reponse - 1, seq_a),
+        _tcp(999.25, *vers_dns, TH_ACK, seq_a, seq_reponse),
+        _tcp(1000, *vers_dns, donnees, seq_b, seq_reponse, qb),
+        _tcp(1010, *vers_dns, donnees, seq_a, seq_reponse, qa),
+        _tcp(1011, *vers_client, donnees, seq_reponse, fin_client, ra),
+        _tcp(1011.125, *vers_dns, TH_ACK, fin_client, seq_reponse + len(ra)),
+    ]
+    dns = _analyse_dns_tcp(tmp_path, capsys, trames, [("hors-fenetre", 705), ("avant-A", 1005)])
+    assert sorted((r["qname"], r["matches"][0]["rule"]) for r in dns) == [
+        ("a.example", "dns-servfail"), ("b.example", "dns-no-answer")]
+    assert all("suspects" not in r for r in dns)
 
 
 def test_udp_fin_au_dernier_datagramme_et_delai_signe(udp_app):

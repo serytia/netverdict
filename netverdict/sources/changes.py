@@ -20,8 +20,9 @@ _MIN_TS = (date.min - _EPOCH_DAY).days * 86400
 _END_TS = ((date.max - _EPOCH_DAY).days + 1) * 86400
 
 # Les heures Graph et Intune ont sept decimales. Le lecteur accepte 1 a 9
-# chiffres et fromisoformat conserve les six premiers sans arrondir. Cette
-# troncature peut ramener un changement sur la borne a moins d'une microseconde.
+# chiffres et fromisoformat conserve les six premiers sans arrondir. La troncature
+# ISO et l'arrondi des heures de capture et de changement en secondes flottantes
+# peuvent masquer un ecart de moins de 1,25 microseconde aux dates actuelles.
 _ISO_STAMP = re.compile(
     r"(?P<date>[^Tt ]+)[Tt ]"
     r"(?P<clock>[0-9]{2}(?::?[0-9]{2}(?::?[0-9]{2}(?:[.,][0-9]{1,9})?)?)?)"

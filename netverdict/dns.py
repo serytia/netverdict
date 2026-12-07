@@ -142,7 +142,8 @@ class DnsMsg:
     # Message lu sur TCP/53 et non en datagramme : c'est le repli obligatoire
     # apres une reponse tronquee, et son ABOUTISSEMENT devient alors visible.
     over_tcp: bool = False
-    # Sur TCP, tout message suivant le premier de son sens en reprend l'heure.
+    # Le message suit le premier de son sens, ou le segment qui donne ts
+    # n'est pas celui qui commence le flux reassemble.
     tcp_ts_inherited: bool = field(default=False, repr=False, compare=False)
 
 
@@ -289,12 +290,15 @@ def reassemble_stream(segments: Iterable[tuple[int, bytes]]) -> tuple[bytes, boo
 
 
 def parse_dns_over_tcp(ts: float, src: str, dst: str, sport: int, dport: int,
-                       stream: bytes, complet: bool = True) -> list[DnsMsg]:
+                       stream: bytes, complet: bool = True, *,
+                       tcp_ts_inherited: bool = False) -> list[DnsMsg]:
     """Messages DNS d'un flux TCP/53 (RFC 1035 §4.2.2 : chaque message est
     precede de sa longueur sur deux octets).
 
     Un flux peut en porter plusieurs (pipelining, transfert de zone). Le
-    dernier message incomplet est ignore plutot que devine."""
+    dernier message incomplet est ignore plutot que devine.
+    Si le premier segment capture ne correspond pas au debut reassemble,
+    `tcp_ts_inherited` marque aussi le premier message de ce sens."""
     out: list[DnsMsg] = []
     pos = 0
     while pos + 2 <= len(stream):
@@ -315,7 +319,7 @@ def parse_dns_over_tcp(ts: float, src: str, dst: str, sport: int, dport: int,
                 msg.answers = []
                 msg.answers_readable = False
             msg.over_tcp = True
-            msg.tcp_ts_inherited = bool(out)
+            msg.tcp_ts_inherited = tcp_ts_inherited or bool(out)
             out.append(msg)
     return out
 
