@@ -15,6 +15,9 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
+from .correlate import (Suspect, attributions, correlate, suspects_for_dns,
+                        suspects_for_udp)
+from .flows import ScanEvent
 from .i18n import DEFAULT_LANG, t
 # La constante vit desormais dans pcap.py, a cote de la propriete
 # `t_fin_fiable` qui s'en sert : l'avertissement d'ici et la borne de duree
@@ -206,7 +209,6 @@ def scans_of(tl: Optional[Timeline]) -> list:
     entre un balayage de 4000 ports et un de 31, c'est le premier qui compte,
     meme s'il est plus ancien.
     """
-    from .flows import ScanEvent
     if tl is None:
         return []
     return sorted((e for e in tl.events if isinstance(e, ScanEvent)),
@@ -287,6 +289,32 @@ def render_scans(tl: Timeline, con: Console, top: int = 10,
     con.print()
 
 
+def _timeline_for_dns_udp(timeline: Optional[Timeline]) -> Optional[Timeline]:
+    # Sans source fournie, la CLI peut creer une timeline pour les seuls
+    # scans du pcap. Le rapport historique les rattachait uniquement au TCP.
+    # add_source laisse un compteur meme si la source fournie etait vide.
+    if (timeline is not None and not timeline.stats
+            and all(isinstance(e, ScanEvent) for e in timeline.events)):
+        return None
+    return timeline
+
+
+def _append_suspects(body: Text, suspects: list[Suspect], lang: str) -> None:
+    if not suspects:
+        return
+    body.append(f"\n{t('report.suspects_header', lang)}\n", style="bold")
+    for sp in suspects:
+        e = sp.event
+        marque = "*" if sp.affinity else "-"
+        provenance = f" [{e.source_file}]" if e.source_file else ""
+        body.append(f"  {marque} {_fmt_ts(e.ts, e.tz_known)} "
+                    f"[{e.category}] {e.host} — {e.message} "
+                    f"({sp.describe(lang)}){provenance}\n",
+                    style="yellow" if sp.affinity else "")
+    if any(sp.affinity for sp in suspects):
+        body.append(f"    {t('report.suspects_legend', lang)}\n", style="dim")
+
+
 def render_console(cap: Capture, verdicts: list[FlowVerdict],
                    snapshot: Optional[HostSnapshot] = None,
                    top: int = 10, console: Optional[Console] = None,
@@ -302,8 +330,8 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
     # Suspects rattaches a chaque flux. Indexe par position dans `verdicts`,
     # avant tout tri d'affichage — l'ordre d'affichage ne doit pas changer
     # l'association flux <-> suspects.
-    from .correlate import attributions, correlate
     suspects_par_flux = correlate(verdicts, timeline)
+    timeline_dns_udp = _timeline_for_dns_udp(timeline)
     process_par_flux = attributions(verdicts, timeline)
     position_de = {id(fv): i for i, fv in enumerate(verdicts)}
 
@@ -419,6 +447,7 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
             if suivants:
                 body.append(f"  * {t('report.dns_leads_to', lang)}"
                             f"{', '.join(sorted(set(suivants)))}\n", style="cyan")
+            _append_suspects(body, suspects_for_dns(dv, timeline_dns_udp), lang)
             if m.remediation:
                 body.append(f"\n{t('report.fix_header', lang)}\n", style="bold")
                 for line in m.remediation.splitlines():
@@ -484,6 +513,7 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
             if not us.direction_confident:
                 body.append(f"  * {t('report.udp_direction_unsure', lang)}\n",
                             style="dim")
+            _append_suspects(body, suspects_for_udp(uv, timeline_dns_udp), lang)
             if m.remediation:
                 body.append(f"\n{t('report.fix_header', lang)}\n", style="bold")
                 for line in m.remediation.splitlines():
@@ -559,20 +589,7 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
         # correction : c'est souvent la reponse la plus rapide, et c'est la
         # que l'admin regarde. Vocabulaire du SOUPCON, jamais de la cause.
         mes_suspects = suspects_par_flux.get(position_de.get(id(fv), -1), [])
-        if mes_suspects:
-            body.append(f"\n{t('report.suspects_header', lang)}\n",
-                        style="bold")
-            for sp in mes_suspects:
-                e = sp.event
-                marque = "*" if sp.affinity else "-"
-                provenance = f" [{e.source_file}]" if e.source_file else ""
-                body.append(f"  {marque} {_fmt_ts(e.ts, e.tz_known)} "
-                            f"[{e.category}] {e.host} — {e.message} "
-                            f"({sp.describe(lang)}){provenance}\n",
-                            style="yellow" if sp.affinity else "")
-            if any(sp.affinity for sp in mes_suspects):
-                body.append(f"    {t('report.suspects_legend', lang)}\n",
-                            style="dim")
+        _append_suspects(body, mes_suspects, lang)
 
         if m.remediation:
             body.append(f"\n{t('report.fix_header', lang)}\n", style="bold")
@@ -635,6 +652,24 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
     con.print()
 
 
+def _suspect_fields(suspects: list[Suspect]) -> dict:
+    if not suspects:
+        return {}
+    return {"suspects": [{
+        "ts": sp.event.ts,
+        "delay_s": sp.delay_s,
+        "during_flow": sp.during_flow,
+        "affinity": sp.affinity,
+        "tz_known": sp.event.tz_known,
+        "source": sp.event.source,
+        "host": sp.event.host,
+        "category": sp.event.category,
+        "ident": sp.event.ident,
+        "message": sp.event.message,
+        **({"source_file": sp.event.source_file} if sp.event.source_file else {}),
+    } for sp in suspects]}
+
+
 def to_json(cap: Capture, verdicts: list[FlowVerdict],
             snapshot: Optional[HostSnapshot] = None,
             timeline: Optional[Timeline] = None,
@@ -651,8 +686,8 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
     marcher quelle que soit --lang. Seule la PROSE (title, evidence,
     remediation) est localisee — c'est aussi elle que --explain relit."""
     st = cap.stats
-    from .correlate import attributions, correlate
     suspects_par_flux = correlate(verdicts, timeline)
+    timeline_dns_udp = _timeline_for_dns_udp(timeline)
     process_par_flux = attributions(verdicts, timeline)
     out = {
         "netverdict": 1,
@@ -684,6 +719,7 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
                 "evidence": m.evidence,
                 "remediation": m.remediation,
             } for m in dv.matches],
+            **_suspect_fields(suspects_for_dns(dv, timeline_dns_udp)),
         } for dv in dns_verdicts]
     if udp_verdicts is not None:
         out["udp"] = [{
@@ -700,6 +736,7 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
                 "evidence": m.evidence,
                 "remediation": m.remediation,
             } for m in uv.matches],
+            **_suspect_fields(suspects_for_udp(uv, timeline_dns_udp)),
         } for uv in udp_verdicts]
     dns_links = dns_links or {}
     for index, fv in enumerate(verdicts):
@@ -735,9 +772,6 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
                     "cpu_pct": ctx.cpu_pct, "disk_busy_pct": ctx.disk_busy_pct,
                     "process_cpu_pct": ctx.process_cpu_pct,
                 }
-        # Suspects rattaches a ce flux. `affinity` et `during_flow` sont
-        # exposes pour qu'un consommateur machine puisse ponderer lui-meme —
-        # et le nom du champ dit qu'il s'agit de suspects, pas de causes.
         if attr := process_par_flux.get(index):
             c = attr.connection
             entry["process_attribution"] = {
@@ -756,20 +790,7 @@ def to_json(cap: Capture, verdicts: list[FlowVerdict],
                 "initiated": c.initiated,
                 "ts": attr.event.ts,
             }
-        if suspects := suspects_par_flux.get(index):
-            entry["suspects"] = [{
-                "ts": sp.event.ts,
-                "delay_s": sp.delay_s,
-                "during_flow": sp.during_flow,
-                "affinity": sp.affinity,
-                "tz_known": sp.event.tz_known,
-                "source": sp.event.source,
-                "host": sp.event.host,
-                "category": sp.event.category,
-                "ident": sp.event.ident,
-                "message": sp.event.message,
-                **({"source_file": sp.event.source_file} if sp.event.source_file else {}),
-            } for sp in suspects]
+        entry.update(_suspect_fields(suspects_par_flux.get(index, [])))
         out["flows"].append(entry)
     if timeline is not None:
         out["timeline"] = {

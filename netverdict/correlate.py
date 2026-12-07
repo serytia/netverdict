@@ -1,8 +1,8 @@
-"""Correlation changement d'infra <-> verdict de flux (v1.2).
+"""Correlation entre changements d'infra et verdicts TCP, DNS et UDP.
 
 La timeline (timeline.py) repond « qu'est-ce qui a change dans l'infra ». Ce
 module repond la question suivante, celle que l'admin se pose vraiment :
-« lequel de ces changements concerne CE flux en panne ? »
+« lequel de ces changements concerne cette transaction en panne ? »
 
 CE QU'IL FAIT ET CE QU'IL NE FAIT PAS
 -------------------------------------
@@ -30,7 +30,7 @@ from typing import Optional
 
 from .burst import BurstEvent
 from .i18n import DEFAULT_LANG, t
-from .rules.engine import FlowVerdict
+from .rules.engine import DnsVerdict, FlowVerdict, Match, UdpVerdict
 from .timeline import CHANGE_CATEGORIES, Timeline, TimelineEvent
 
 # Fenetre au-dela de laquelle un changement anterieur n'est plus rattache a un
@@ -101,11 +101,10 @@ _AFFINITY: dict[str, set[str]] = {
 
 @dataclass
 class Suspect:
-    """Un changement d'infra rattache a un flux, avec de quoi le juger."""
+    """Un evenement rattache a une transaction, avec de quoi le juger."""
 
     event: TimelineEvent
-    # Ecart signe par rapport au PREMIER PAQUET du flux : positif = le
-    # changement precede le flux, negatif = il survient pendant.
+    # Ecart signe au debut de la transaction : positif avant, negatif pendant.
     delay_s: float
     # La categorie du changement peut-elle plausiblement produire ce verdict ?
     affinity: bool
@@ -148,33 +147,15 @@ class Suspect:
                  when=ligne)
 
 
-def suspects_for(fv: FlowVerdict, timeline: Timeline,
-                 window_s: float = STRONG_WINDOW_S,
-                 limit: int = MAX_SUSPECTS_PER_FLOW) -> list[Suspect]:
-    """Evenements a verifier pour ce flux, du plus pertinent au moins.
-
-    Candidats : les evenements de SUSPECT_CATEGORIES (changements d'infra plus
-    rafales de journaux) survenus dans [t_first - window_s, fin du flux].
-    On inclut ce qui se produit PENDANT le flux parce qu'un RST en pleine
-    session ou une chute de debit peut avoir ete cause par un changement
-    posterieur au premier paquet — l'instant de l'anomalie nous est inconnu.
-
-    Tri : affinite d'abord (un changement du bon type passe devant), puis
-    proximite temporelle. Aucun candidat n'est exclu pour manque d'affinite.
-
-    Un flux sain (RAS) ou sans verdict ne recoit rien : rattacher des
-    changements a un flux qui va bien ne produirait que du bruit.
-    """
-    if fv.primary is None or fv.verdict == "RAS":
+def _suspects_for_transaction(t_first: float, t_end: float, primary: Optional[Match],
+                             timeline: Optional[Timeline], window_s: float,
+                             limit: int) -> list[Suspect]:
+    """Classe les evenements dans [t_first - window_s, t_end], bornes incluses."""
+    if timeline is None or primary is None or primary.verdict == "RAS":
         return []
 
-    # Pas de garde de "verite" sur t_first : l'epoch 0 est une VALEUR, pas une
-    # absence (pcap synthetique ou anonymise). Un `if not t_first` desactivait
-    # la correlation en silence sur ces captures — precisement le genre de
-    # panne muette que cet outil existe pour debusquer.
-    t_first = fv.signals.t_first
-    t_end = t_first + max(0.0, fv.signals.duration_s)
-    plausibles = _AFFINITY.get(fv.verdict or "", set())
+    # L'epoch 0 est un debut valide (pcap synthetique ou anonymise).
+    plausibles = _AFFINITY.get(primary.verdict, set())
 
     out: list[Suspect] = []
     for e in timeline.events:
@@ -185,9 +166,36 @@ def suspects_for(fv: FlowVerdict, timeline: Timeline,
         out.append(Suspect(event=e, delay_s=t_first - e.ts,
                            affinity=e.category in plausibles))
 
-    # Affinite decroissante, puis le plus proche du debut du flux d'abord.
+    # Affinite decroissante, puis le plus proche du debut de la transaction.
     out.sort(key=lambda s: (not s.affinity, abs(s.delay_s)))
     return out[:limit]
+
+
+def suspects_for(fv: FlowVerdict, timeline: Timeline,
+                 window_s: float = STRONG_WINDOW_S,
+                 limit: int = MAX_SUSPECTS_PER_FLOW) -> list[Suspect]:
+    """Evenements a verifier pour un flux TCP, du plus pertinent au moins."""
+    s = fv.signals
+    return _suspects_for_transaction(s.t_first, s.t_first + max(0.0, s.duration_s),
+                                    fv.primary, timeline, window_s, limit)
+
+
+def suspects_for_dns(dv: DnsVerdict, timeline: Optional[Timeline],
+                     window_s: float = STRONG_WINDOW_S,
+                     limit: int = MAX_SUSPECTS_PER_FLOW) -> list[Suspect]:
+    """La resolution va de la premiere question a la fin observee, meme sans reponse."""
+    s = dv.signals
+    return _suspects_for_transaction(s.t_first, s.t_first + s.observed_ms / 1000,
+                                    dv.primary, timeline, window_s, limit)
+
+
+def suspects_for_udp(uv: UdpVerdict, timeline: Optional[Timeline],
+                     window_s: float = STRONG_WINDOW_S,
+                     limit: int = MAX_SUSPECTS_PER_FLOW) -> list[Suspect]:
+    """Evenements a verifier jusqu'a la fin de la conversation UDP."""
+    s = uv.signals
+    return _suspects_for_transaction(s.t_first, s.t_first + s.duration_s,
+                                    uv.primary, timeline, window_s, limit)
 
 
 # ---------------------------------------------------------------------------
