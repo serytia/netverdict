@@ -9,9 +9,9 @@ import dpkt
 import pytest
 from rich.console import Console
 
+from netverdict import correlate as correlation
 from netverdict.burst import BurstEvent
 from netverdict.cli import main
-from netverdict.correlate import correlate, suspects_for_dns, suspects_for_udp
 from netverdict.i18n import t
 from netverdict.pcap import Capture
 from netverdict.report import render_console, to_json
@@ -83,9 +83,9 @@ def test_dns_fin_a_la_reponse_ou_derniere_tentative(tmp_path, capsys, repondue, 
 def test_dns_muette_appel_direct_derniere_tentative_absente_ou_a_zero():
     dv, = _verdict([msg(-1), msg(0)], load_dns_rules(), capture_end=700)
     tl = Timeline(events=[_event(-1), _event(0), _event(0.125)])
-    assert [s.event.ts for s in suspects_for_dns(dv, tl)] == [-1]
+    assert [s.event.ts for s in correlation.suspects_for_dns(dv, tl)] == [-1]
     date = replace(dv, t_last_attempt=0.0)
-    assert [s.event.ts for s in suspects_for_dns(date, tl)] == [-1, 0]
+    assert [s.event.ts for s in correlation.suspects_for_dns(date, tl)] == [-1, 0]
 
 
 def test_udp_fin_au_dernier_datagramme_et_delai_signe(udp_app):
@@ -110,7 +110,7 @@ def test_udp_fin_au_dernier_datagramme_et_delai_signe(udp_app):
 def test_udp_duree_negative_ramenee_a_zero(udp_app):
     uv = replace(udp_app, signals=replace(udp_app.signals, duration_s=-1))
     tl = Timeline(events=[_event(1000), _event(1000.125)])
-    assert [s.delay_s for s in suspects_for_udp(uv, tl)] == [0]
+    assert [s.delay_s for s in correlation.suspects_for_udp(uv, tl)] == [0]
 
 
 def test_ras_et_absence_de_verdict_sans_suspect():
@@ -131,19 +131,19 @@ def test_ras_et_absence_de_verdict_sans_suspect():
 
 def test_fenetre_inclut_300_secondes_et_exclut_au_dela(dns_reseau):
     tl = Timeline(events=[_event(699.875), _event(700)])
-    assert [s.delay_s for s in suspects_for_dns(dns_reseau, tl)] == [300]
+    assert [s.delay_s for s in correlation.suspects_for_dns(dns_reseau, tl)] == [300]
 
 
 def test_limite_aux_trois_meilleurs_suspects(udp_app):
     tl = Timeline(events=[_event(ts) for ts in (995, 996, 997, 998, 999)])
-    assert [s.delay_s for s in suspects_for_udp(udp_app, tl)] == [1, 2, 3]
+    assert [s.delay_s for s in correlation.suspects_for_udp(udp_app, tl)] == [1, 2, 3]
 
 
 def test_tri_par_affinite_puis_distance_au_debut(dns_reseau):
     tl = Timeline(events=[_event(1000.03125, "power"), _event(1000.125, "network"),
                           _event(999.9375, "change"), _event(1000, "info")])
     assert [(s.event.category, s.affinity, s.delay_s)
-            for s in suspects_for_dns(dns_reseau, tl)] == [
+            for s in correlation.suspects_for_dns(dns_reseau, tl)] == [
         ("change", True, 0.0625), ("network", True, -0.125), ("power", False, -0.03125),
     ]
 
@@ -166,7 +166,7 @@ def test_rafale_udp_datee_par_son_debut(udp_app):
                        category="burst", severity=2, message="Warnings", lines=420)
     # La seconde rafale chevauche la conversation mais a commence trop tot.
     tl = Timeline(events=[replace(burst, ts=699, end=1001), burst])
-    suspect, = suspects_for_udp(udp_app, tl)
+    suspect, = correlation.suspects_for_udp(udp_app, tl)
     assert suspect.event is burst
     assert (suspect.delay_s, suspect.affinity, suspect.during_flow) == (90, True, False)
     assert ("burst from app on db: 420 lines in 60 s, 90 s before the transaction"
@@ -190,7 +190,7 @@ def test_correlate_mixte_et_parite_du_schema_tcp(analyze, dns_reseau, udp_app):
     flux = replace(flux, signals=replace(flux.signals, t_first=1000))
     tl = Timeline(events=[_event(998)])
     tl.add_source("changes:controle.jsonl", [_event(999)], SourceStats(parsed=1, total_lines=1))
-    table = correlate([udp_app, flux, DnsVerdict(dns_reseau.signals), dns_reseau], tl)
+    table = correlation.correlate([udp_app, flux, DnsVerdict(dns_reseau.signals), dns_reseau], tl)
     assert set(table) == {0, 1, 3}
     report = json.loads(to_json(Capture(), [flux], timeline=tl, dns_verdicts=[dns_reseau],
                                 udp_verdicts=[udp_app]))
