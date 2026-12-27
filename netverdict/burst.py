@@ -126,7 +126,7 @@ def _lignes_de_la_rafale(avant: list[TimelineEvent], chauds: list[list[TimelineE
     fin_du_dernier = len(lignes) - len(apres)
     debut_du_dernier = fin_du_dernier - len(chauds[-1])
     fin = max(range(debut_du_dernier, len(lignes)), key=avance) + 1
-    if fin - debut_du_dernier < seuil:
+    if fin - max(debut, debut_du_dernier) < seuil:
         fin = fin_du_dernier
     # Le syslog date a la seconde, et une rafale ne remplit pas sa premiere ni
     # sa derniere : leurs quelques lignes en sont.

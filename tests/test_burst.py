@@ -281,6 +281,13 @@ def test_une_minute_a_peine_au_dessus_du_seuil_garde_toutes_ses_lignes():
     assert (r.ts, r.end, r.lines) == (T0 + 3, T0 + 44, 202)
 
 
+@pytest.mark.parametrize(("pic", "fin", "lignes"), [(200, 31, 200), (190, 60, 200)])
+def test_une_minute_n_est_pas_coupee_des_deux_cotes_sous_le_seuil(pic, fin, lignes):
+    """Chaque bord se retire sans passer sous le seuil, mais pas les deux."""
+    r, = detect_bursts(_serre(0, 10) + _serre(30, pic, 1000) + _serre(59, 10))
+    assert (r.ts, r.end, r.lines) == (T0 + 30, T0 + fin, lignes)
+
+
 # --- 3. Non-regression sur le corpus de demonstration -----------------------
 
 def test_le_corpus_du_lab_ne_produit_aucune_rafale(tmp_path, monkeypatch):
