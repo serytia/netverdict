@@ -532,11 +532,10 @@ def _noms_compatibles(a: str, b: str) -> bool:
     return x == y
 
 
-def _porte_le_nom(m: DnsMsg, res: "DnsResolution") -> bool:
-    if m.qname is not None and not res.qname_truncated:
-        return m.qname.lower() == res.qname.lower()
-    nom = m.qname or m.qname_partial
-    return bool(nom) and _noms_compatibles(nom, res.qname)
+def _meme_nom(nom: str, coupe: bool, res: "DnsResolution") -> bool:
+    if not (coupe or res.qname_truncated):
+        return nom.lower() == res.qname.lower()
+    return _noms_compatibles(nom, res.qname)
 
 
 def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = None,
@@ -739,12 +738,18 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
             res.resolvers.append(m.dst)
 
     tcp53 = list(tcp53 or [])
-    # (client, resolveur) -> reponses lues en TCP, y compris celles dont la
-    # question manque a la capture.
-    en_tcp: dict[tuple, list[DnsMsg]] = {}
+    # (client, resolveur) -> [(reponse lue en TCP, nom, nom coupe)]. Le nom est
+    # celui de sa question. Quand elle manque a la capture, c'est celui que la
+    # reponse porte, s'il en reste quelque chose : un nom dont rien n'est lu
+    # serait celui de n'importe quelle question.
+    noms = {id(r.response): (r.qname, r.qname_truncated)
+            for r in resolutions if r.response is not None}
+    en_tcp: dict[tuple, list[tuple[DnsMsg, str, bool]]] = {}
     for m in ordered:
         if m.is_response and m.over_tcp:
-            en_tcp.setdefault((m.dst, m.src), []).append(m)
+            nom, coupe = noms.get(id(m), (m.qname or m.qname_partial, m.qname is None))
+            if id(m) in noms or nom not in (None, "..."):
+                en_tcp.setdefault((m.dst, m.src), []).append((m, nom, coupe))
     for res in resolutions:
         if res.response is None:
             # A la microseconde : la difference de deux flottants rend un rien
@@ -776,9 +781,9 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
             # nom, et un repli TCP reussi sur l'un vaut pour l'autre).
             reponse_tcp = any(
                 m is not res.response and m.ts >= res.response.ts
-                and _porte_le_nom(m, res)
+                and _meme_nom(nom, coupe, res)
                 for resolveur in res.resolvers
-                for m in en_tcp.get((res.client, resolveur), ()))
+                for m, nom, coupe in en_tcp.get((res.client, resolveur), ()))
             res.tcp_retry_ok = reponse_tcp or any(
                 len(t) > 3 and t[3] for t in candidats)
     return resolutions

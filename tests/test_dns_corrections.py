@@ -120,6 +120,28 @@ def test_une_reprise_en_tcp_suit_de_pres_la_reponse_tronquee(
     assert _regles(dns_rules, build_resolutions(msgs, 700.0, tcp53)[0], 700.0) == regle
 
 
+AUCUNE = ["dns-truncated-no-tcp-retry"]
+
+
+@pytest.mark.parametrize(("nom_en_tcp", "question", "reponse", "regle"), [
+    # Sans sa question, une reponse au nom entierement coupe est celle de n'importe quel nom.
+    ("api.corp", None, 12, AUCUNE), ("web.corp", None, 12, AUCUNE),
+    # Le debut lu suffit s'il concorde.
+    ("api.corp", None, 16, []), ("web.corp", None, 16, AUCUNE),
+    # Question vue : c'est elle qui dit le nom, quand la reponse n'en a rien garde.
+    ("api.corp", 99, 12, []), ("web.corp", 99, 12, AUCUNE),
+    # Rien lu d'aucun cote : l'echange existe, on n'accuse personne.
+    ("web.corp", 12, 12, [])])
+def test_une_reponse_en_tcp_au_nom_coupe(dns_rules, nom_en_tcp, question, reponse, regle):  # noqa: F811
+    en_tcp = [msg(0.01, txid=7, qname=nom_en_tcp, cut=question)] if question else []
+    en_tcp.append(msg(0.02, txid=7, qname=nom_en_tcp, cut=reponse, response=True))
+    for m in en_tcp:
+        m.over_tcp = True
+    res = build_resolutions([msg(0.0, qname="api.corp"), *en_tcp,
+                             msg(0.002, response=True, tc=True, qname="api.corp")], 700.0)[0]
+    assert _regles(dns_rules, res, 700.0) == regle
+
+
 # -------------------------------------------------------- retour a zero (TCP)
 
 @pytest.mark.parametrize("avant_zero", [0, 1, 10, 22, 23, 24, 60])
