@@ -242,10 +242,11 @@ def test_un_silence_dans_la_rafale_ne_la_raccourcit_pas():
 
 def test_deux_rafales_ne_se_partagent_pas_les_lignes_qui_les_separent():
     """La minute du milieu reste sous le seuil et touche les deux. Ses lignes
-    vont a celle qu'elles prolongent, ou a aucune."""
+    vont a celle qu'elles prolongent, ou a aucune (ici, a une seconde pres)."""
     lentes = _rafale(300, seau=40) + _rafale(150, seau=41) + _rafale(300, seau=42)
     a, b = detect_bursts(_calme(2, 20) + lentes)
-    assert (a.ts, a.lines, b.ts, b.lines) == (T0 + 2400, 300, T0 + 2520, 300)
+    assert (a.ts, a.end, a.lines) == (T0 + 2400, T0 + 2461, 301)
+    assert (b.ts, b.end, b.lines) == (T0 + 2519, T0 + 2580, 301)
     # 50 s de silence, puis une seconde rafale qui commence avant sa minute.
     a, b = detect_bursts(_calme(2, 5) + _serre(410, 210, 21)
                          + _serre(470, 100, 10) + _serre(480, 200, 20))
@@ -264,7 +265,14 @@ def test_un_bruit_de_fond_regulier_n_est_pas_la_rafale():
     """Un extrait de deux minutes : trop court pour connaitre le rythme
     habituel, mais une ligne par seconde n'en fait pas une."""
     r, = detect_bursts(_serre(0, 105, 1) + _serre(105, 200, 20))
-    assert (r.ts, r.end, r.lines) == (T0 + 105, T0 + 115, 200)
+    # A une seconde pres : celle d'avant peut etre le debut de la rafale.
+    assert (r.ts, r.end, r.lines) == (T0 + 104, T0 + 115, 201)
+
+
+def test_une_premiere_seconde_a_peine_entamee_compte():
+    """La rafale part a la fin d'une seconde et finit au debut d'une autre."""
+    r, = detect_bursts([_ev(T0 + 9), *_serre(10, 600, 20), _ev(T0 + 40)])
+    assert (r.ts, r.end, r.lines) == (T0 + 9, T0 + 41, 602)
 
 
 def test_une_minute_a_peine_au_dessus_du_seuil_garde_toutes_ses_lignes():

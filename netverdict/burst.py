@@ -16,6 +16,7 @@ qui mesure ne conclut jamais.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from statistics import median
@@ -111,9 +112,10 @@ def _lignes_de_la_rafale(avant: list[TimelineEvent], chauds: list[list[TimelineE
     un seau de plus de chaque cote, reste froid : elle a pu y commencer.
     """
     lignes = [*avant, *(e for seau in chauds for e in seau), *apres]
+    heures = [e.ts for e in lignes]
 
     def avance(i: int) -> float:
-        return i - lignes[i].ts * seuil / bucket_s
+        return i - heures[i] * seuil / bucket_s
 
     # Coupe la ou il resterait trop peu de lignes pour faire une rafale, un
     # seau n'est pas coupe : ses lignes n'en font une qu'ensemble.
@@ -126,7 +128,10 @@ def _lignes_de_la_rafale(avant: list[TimelineEvent], chauds: list[list[TimelineE
     fin = max(range(debut_du_dernier, len(lignes)), key=avance) + 1
     if fin - debut_du_dernier < seuil:
         fin = fin_du_dernier
-    return lignes[debut:fin]
+    # Le syslog date a la seconde, et une rafale ne remplit pas sa premiere ni
+    # sa derniere : leurs quelques lignes en sont.
+    return lignes[bisect_left(heures, heures[debut] - 1.0):
+                  bisect_right(heures, heures[fin - 1] + 1.0)]
 
 
 def detect_bursts(events: Iterable[TimelineEvent], bucket_s: int = 60,
