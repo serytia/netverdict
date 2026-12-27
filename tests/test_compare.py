@@ -11,21 +11,21 @@ import dpkt
 import pytest
 
 from make_fixtures import CLIENT, SERVER, _handshake, _tcp, write_pcap
-from dpkt.tcp import TH_ACK, TH_PUSH
+from dpkt.tcp import TH_ACK, TH_PUSH, TH_RST, TH_SYN
 
 from netverdict.cli import main
 from netverdict.compare import comparer, estimer_horloges
 
 
-def _echange(t0=0.0, n_data=5):
+def _echange(t0=0.0, n_data=5, isn=1000):
     """Handshake + n segments client->serveur, chacun acquitte."""
-    pkts = _handshake(t0, 51000, 80)
-    seq, t = 1001, t0 + 0.01
+    pkts = _handshake(t0, 51000, 80, cseq=isn, sseq=isn + 1000)
+    seq, t = isn + 1, t0 + 0.01
     for i in range(n_data):
         pkts.append(_tcp(t, CLIENT, SERVER, 51000, 80, TH_PUSH | TH_ACK,
-                         seq=seq, ack=2001, payload=bytes([i]) * 100))
+                         seq=seq, ack=isn + 1001, payload=bytes([i]) * 100))
         pkts.append(_tcp(t + 0.002, SERVER, CLIENT, 80, 51000, TH_ACK,
-                         seq=2001, ack=seq + 100))
+                         seq=isn + 1001, ack=seq + 100))
         seq += 100
         t += 0.01
     return pkts
@@ -149,6 +149,47 @@ def test_nat_probable_est_signale(tmp_path):
     resultats, diag = comparer(a, b)
     assert diag["nat_probable"] is True
     assert resultats == []
+
+
+# --- port client reutilise : toutes ses connexions comptent ----------------
+
+AVANT, APRES = _echange(1.0, isn=70_000), _echange(5.0)
+SYN_PERDU = _tcp(0.0, CLIENT, SERVER, 51000, 80, TH_SYN, seq=900_000)
+RST_DU_PAREFEU = _tcp(0.001, SERVER, CLIENT, 80, 51000, TH_RST | TH_ACK, ack=900_001)
+
+
+def _verdict(tmp_path, amont, aval):
+    """Le verdict du port, et (emis, perdus) dans chaque sens."""
+    a, b = tmp_path / "a.pcap", tmp_path / "b.pcap"
+    write_pcap(a, amont)
+    write_pcap(b, aval)
+    (flux,), diag = comparer(a, b)
+    assert (diag["flux_a"], diag["flux_b"], diag["flux_communs"]) == (1, 1, 1)
+    return flux.verdict()[0], [(e.segments_amont, e.perdus) for e in flux.ecarts]
+
+
+@pytest.mark.parametrize("tentative", [[SYN_PERDU], [SYN_PERDU, RST_DU_PAREFEU]],
+                         ids=["sans reponse", "rejetee en chemin"])
+def test_un_syn_jamais_arrive_compte_meme_si_le_port_resert(tmp_path, tentative):
+    assert _verdict(tmp_path, tentative + APRES, _decaler(APRES, 0, 0.0002)) \
+        == ("RESEAU", [(8, 1), (6, 0)])
+
+
+def test_une_perte_dans_une_connexion_plus_ancienne_se_voit(tmp_path):
+    tout = AVANT + APRES
+    assert _verdict(tmp_path, tout, _decaler(tout, 0, 0.0002, perdre=(3,))) \
+        == ("RESEAU", [(14, 1), (12, 0)])
+
+
+def test_une_connexion_finie_avant_l_autre_capture_n_est_pas_une_perte(tmp_path):
+    """Personne ne lance deux captures a la meme seconde."""
+    sain = ("RAS", [(7, 0), (6, 0)])
+    assert _verdict(tmp_path, AVANT + APRES, _decaler(APRES, 0, 0.0002)) == sain
+    assert _verdict(tmp_path, APRES, _decaler(AVANT + APRES, 0, 0.0002)) == sain
+
+
+def test_deux_captures_sans_une_connexion_commune_ne_concluent_pas(tmp_path):
+    assert _verdict(tmp_path, AVANT, _decaler(APRES, 0, 0.0002)) == ("AMBIGU", [])
 
 
 # --- bout en bout CLI ------------------------------------------------------

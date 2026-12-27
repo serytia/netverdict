@@ -30,6 +30,7 @@ LES DEUX PIEGES, ET COMMENT ILS SONT TRAITES
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -121,6 +122,34 @@ def _index_segments(flux) -> dict[tuple, list[float]]:
     return index
 
 
+def _segments_aux_deux_points(flux_a: list, flux_b: list) -> tuple[dict, dict]:
+    """Les segments d'un quadruplet en A et en B, toutes connexions confondues.
+
+    Un port client reutilise porte plusieurs connexions. N'en comparer qu'une
+    faisait dire « tout a ete retrouve » alors que le SYN d'une autre n'etait
+    jamais arrive. Leurs numeros de sequence suffisent a ne pas les melanger.
+
+    Une connexion vue d'un seul point est ecartee si ce point a RECU quelque
+    chose de l'autre cote : c'est passe, donc l'autre capture ne tournait pas
+    a ce moment-la. Un RST ne le prouve pas, un pare-feu entre les deux points
+    en emet aussi. Quand rien n'a ete recu, elle reste : elle s'est perdue.
+    """
+    par_a, par_b = ([_index_segments(f) for f in flux] for flux in (flux_a, flux_b))
+    fusions = []
+    for ici, en_face, recu in ((par_a, par_b, "s2c"), (par_b, par_a, "c2s")):
+        vus_en_face = set().union(*en_face)
+        fusion: dict[tuple, list[float]] = {}
+        for index in ici:
+            passee = any(sens == recu and not drapeaux & dpkt.tcp.TH_RST
+                         for sens, _, _, drapeaux in index)
+            if passee and vus_en_face.isdisjoint(index):
+                continue
+            for cle, ts in index.items():
+                fusion.setdefault(cle, []).extend(ts)
+        fusions.append(fusion)
+    return fusions[0], fusions[1]
+
+
 def estimer_horloges(idx_a: dict[tuple, list[float]],
                      idx_b: dict[tuple, list[float]],
                      ) -> tuple[Optional[float], Optional[float]]:
@@ -195,10 +224,11 @@ def comparer_captures(cap_a: Capture, cap_b: Capture, lang: str = DEFAULT_LANG,
     Retourne (comparaisons, diagnostic) ou diagnostic porte ce qui concerne
     les fichiers eux-memes (flux communs, suspicion de NAT...).
     """
-    flux_a = {CleFlux(f.client, f.cport, f.server, f.sport): f
-              for f in build_flows(cap_a)}
-    flux_b = {CleFlux(f.client, f.cport, f.server, f.sport): f
-              for f in build_flows(cap_b)}
+    flux_a: dict[CleFlux, list] = defaultdict(list)
+    flux_b: dict[CleFlux, list] = defaultdict(list)
+    for flux, cap in ((flux_a, cap_a), (flux_b, cap_b)):
+        for f in build_flows(cap):
+            flux[CleFlux(f.client, f.cport, f.server, f.sport)].append(f)
 
     communs = sorted(set(flux_a) & set(flux_b), key=str)
     diagnostic = {
@@ -213,8 +243,7 @@ def comparer_captures(cap_a: Capture, cap_b: Capture, lang: str = DEFAULT_LANG,
 
     resultats: list[ComparaisonFlux] = []
     for cle in communs:
-        idx_a = _index_segments(flux_a[cle])
-        idx_b = _index_segments(flux_b[cle])
+        idx_a, idx_b = _segments_aux_deux_points(flux_a[cle], flux_b[cle])
         offset, latence = estimer_horloges(idx_a, idx_b)
 
         comp = ComparaisonFlux(cle=cle, offset_horloge_s=offset,
