@@ -9,14 +9,17 @@ pktmon en echec finissait par « Bundle pret ».
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
 import netverdict
 from netverdict.cli import main
+from netverdict.pcap import read_capture
 
 SCRIPTS = Path(netverdict.__file__).parent / "capture"
 
@@ -159,3 +162,27 @@ def test_une_panne_de_pktmon_rend_2_et_se_dit(tmp_path, cas, admin, phrase, trac
     assert "Bundle pret" not in out and phrase in err
     # La trace est entiere quand seule la conversion rate : elle reste.
     assert (lot / "capture.etl").exists() is trace_gardee
+
+
+@pytest.mark.skipif(not (sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS")),
+                    reason="capture le trafic de la machine : sur un runner Windows jetable, jamais sur un poste")
+def test_le_vrai_pktmon_rend_un_bundle_qui_se_lit(tmp_path, capfd):
+    """Les codes de retour du faux pktmon sont supposes. Ici, ceux du vrai, et
+    l'etat d'une vraie machine."""
+    fini = threading.Event()
+
+    def trafic():
+        while not fini.wait(0.2):
+            try:
+                socket.create_connection(("example.com", 80), timeout=2).close()
+            except OSError:
+                pass
+    threading.Thread(target=trafic, daemon=True).start()
+    lot = tmp_path / "lot"
+    code = main(["capture", "--duration", "2", "--out", str(lot)])
+    fini.set()
+    assert code == 0, capfd.readouterr().err
+    assert sorted(f.name for f in lot.iterdir()) == ["capture.pcapng", "snapshot.json"]
+    assert read_capture(lot / "capture.pcapng").stats.packets > 0
+    assert main(["analyze", str(lot / "capture.pcapng"),
+                 "--snapshot", str(lot / "snapshot.json")]) in (0, 1)
