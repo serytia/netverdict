@@ -211,10 +211,11 @@ class UdpSignals:
     icmp_port_unreachable: bool = False
     icmp_admin_prohibited: bool = False
     icmp_frag_needed: bool = False
-    # Emetteur de l'erreur qui porte le verdict le plus fort. Un refus et une
-    # taille excessive gardent le leur : les deux regles peuvent sortir a cote
-    # d'un port ferme, et chaque preuve doit nommer la bonne machine.
+    # Emetteur de la premiere erreur, puis celui de chaque nature : plusieurs
+    # regles peuvent sortir ensemble, et chaque preuve doit nommer la bonne
+    # machine.
     icmp_from: str = ""
+    icmp_port_unreachable_from: str = ""
     icmp_admin_prohibited_from: str = ""
     icmp_frag_needed_from: str = ""
     icmp_count: int = 0
@@ -278,11 +279,13 @@ def compute_udp_signals(conv: UdpConversation,
     # Premiere erreur de chaque nature, et non premiere erreur tout court : un
     # TTL expire en route, puis « port ferme » venu du serveur, faisait accuser
     # le routeur d'avoir ferme le port.
-    ferme = refus = taille = autre = retour = None
+    premiere = ferme = refus = taille = autre = retour = None
     for e in conv.icmp:
         if (e.orig_src, e.orig_sport) != (conv.client, conv.cport):
             retour = retour or e
-        elif e.is_port_unreachable:
+            continue
+        premiere = premiere or e
+        if e.is_port_unreachable:
             ferme = ferme or e
         elif e.is_admin_prohibited:
             refus = refus or e
@@ -290,7 +293,6 @@ def compute_udp_signals(conv: UdpConversation,
             taille = taille or e
         else:
             autre = autre or e
-    porteur = ferme or refus or taille or autre
     service = ATTENDENT_UNE_REPONSE.get(conv.sport, "")
     return UdpSignals(
         client=conv.client, server=conv.server,
@@ -304,7 +306,8 @@ def compute_udp_signals(conv: UdpConversation,
         icmp_port_unreachable=ferme is not None,
         icmp_admin_prohibited=refus is not None,
         icmp_frag_needed=taille is not None,
-        icmp_from=porteur.icmp_src if porteur else "",
+        icmp_from=premiere.icmp_src if premiere else "",
+        icmp_port_unreachable_from=ferme.icmp_src if ferme else "",
         icmp_admin_prohibited_from=refus.icmp_src if refus else "",
         icmp_frag_needed_from=taille.icmp_src if taille else "",
         icmp_count=len(conv.icmp),

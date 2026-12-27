@@ -43,7 +43,7 @@ rules:
         # (sinon un ICMP serait visible) » (revue du 15/08/2026).
         - "icmp_port_unreachable == true"
     evidence:
-      - "ICMP port-unreachable emis par {icmp_from} pour {client}:{cport} -> {server}:{sport}"
+      - "ICMP port-unreachable emis par {icmp_port_unreachable_from} pour {client}:{cport} -> {server}:{sport}"
       - "{pkts_c2s} datagramme(s) envoye(s), {pkts_s2c} recu(s)"
     remediation: |
       La machine {server} est joignable et son systeme a repondu lui-meme :
@@ -56,7 +56,7 @@ rules:
       - a-t-il change de port lors d'une mise a jour de configuration ?
     title_en: "Nothing is listening on this UDP port"
     evidence_en:
-      - "ICMP port-unreachable sent by {icmp_from} for {client}:{cport} -> {server}:{sport}"
+      - "ICMP port-unreachable sent by {icmp_port_unreachable_from} for {client}:{cport} -> {server}:{sport}"
       - "{pkts_c2s} datagram(s) sent, {pkts_s2c} received"
     remediation_en: |
       Host {server} is reachable and its own kernel answered: no process is

@@ -168,7 +168,8 @@ def test_chaque_preuve_nomme_l_emetteur_de_son_erreur(tmp_path, udp_rules, ordre
           for i, k in enumerate(ordre, 1)),
     ], udp_rules)
     assert v.primary.rule.id == "udp-port-unreachable"
-    assert v.signals.icmp_from == SERVEUR and v.signals.icmp_count == 4
+    # `icmp_from` reste celui de la premiere : des regles --rules l'emploient.
+    assert v.signals.icmp_from == erreurs[ordre[0]][1] and v.signals.icmp_count == 4
     preuves = {m.rule.id: (m.evidence[0], m.remediation) for m in v.matches}
     assert f"emis par {SERVEUR} pour" in preuves["udp-port-unreachable"][0]
     for regle, qui in (("udp-reject-icmp", "10.0.0.253"), ("udp-mtu-blackhole", "10.0.0.252")):
