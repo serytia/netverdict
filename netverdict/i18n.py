@@ -596,6 +596,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "fr": "Arret : {e}",
         "en": "Stopped: {e}",
     },
+    "err.snapshot_value": {
+        "fr": "valeur inattendue pour {champ} : {valeur}",
+        "en": "unexpected value for {champ}: {valeur}",
+    },
     "err.syslog_tz_needs_syslog": {
         "fr": "--syslog-tz n'a d'effet qu'avec --syslog (aucun fichier syslog "
               "fourni)",

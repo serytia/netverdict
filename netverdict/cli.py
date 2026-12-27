@@ -189,7 +189,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         # et `--json` ecrivait un fichier de ZERO octet : un script appelant ne
         # pouvait pas distinguer « rapport perdu » de « verdicts trouves ».
         try:
-            snapshot = HostSnapshot.load(args.snapshot)
+            snapshot = HostSnapshot.load(args.snapshot, lang)
         except (ValueError, OSError) as e:
             print(f"--snapshot {args.snapshot}: {e}", file=sys.stderr)
             return 2

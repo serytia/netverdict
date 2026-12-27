@@ -22,10 +22,12 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
+from .correlate import _norm_ip
 from .i18n import DEFAULT_LANG, t
 from .signals import FlowSignals
+from .timeline import clean_changes_text
 
 
 @dataclass
@@ -56,22 +58,44 @@ class HostContext:
         return f"[{self.host}] " + ", ".join(parts) if parts else ""
 
 
+def _inattendu(champ: str, valeur, lang: str) -> ValueError:
+    return ValueError(t("err.snapshot_value", lang, champ=champ, valeur=repr(valeur)[:60]))
+
+
+def _objets(data: dict, champ: str, lang: str) -> list[dict]:
+    """Une liste d'objets, vide si le champ manque. PowerShell 5.1 ecrit
+    [null] la ou il n'y avait rien a lister."""
+    brut = data.get(champ)
+    if brut is None:
+        return []
+    if isinstance(brut, list):
+        lus = [o for o in brut if o is not None]
+        if all(isinstance(o, dict) for o in lus):
+            return lus
+    raise _inattendu(champ, brut, lang)
+
+
+def _nombre(objet: dict, champ: str, en: type, lang: str):
+    """Le champ, None s'il manque. Un nombre reste comme il est ecrit (12 ne
+    devient pas 12.0 dans le JSON rendu), un texte est converti."""
+    v = objet.get(champ)
+    if v is None or v == "":
+        return None
+    try:
+        n = en(v)
+    except (TypeError, ValueError, OverflowError):
+        raise _inattendu(champ, v, lang) from None
+    return n if isinstance(v, str) else v
+
+
+class _Socket(NamedTuple):
+    ip: str
+    distant: tuple[str, int]           # port 0 : la socket ecoute
+    process: str
+    pid: int
+
+
 class HostSnapshot:
-    def __init__(self, data: dict):
-        self.data = data
-        self.host = data.get("host", "?")
-        self._by_local_port: dict[int, list[dict]] = {}
-        for c in data.get("connections", []):
-            self._by_local_port.setdefault(int(c.get("local_port", -1)), []).append(c)
-        self._cpu_by_pid = {int(t["pid"]): float(t.get("cpu_pct", 0))
-                            for t in data.get("top_cpu", []) if "pid" in t}
-
-    @classmethod
-    def load(cls, path: str | Path) -> "HostSnapshot":
-        # utf-8-sig : PowerShell 5.1 ecrit l'UTF-8 avec BOM, json.loads
-        # s'etrangle dessus ; -sig tolere les deux formes.
-        return cls(json.loads(Path(path).read_text(encoding="utf-8-sig")))
-
     _WILDCARDS = {"0.0.0.0", "::", ""}
 
     # Une socket sans process proprietaire : TIME_WAIT/CLOSE_WAIT survivent au
@@ -83,50 +107,76 @@ class HostSnapshot:
     # rien dire : l'absence d'attribution est une information honnete.
     _PSEUDO_PROCESS = {"idle", "system", "system idle process", "-", ""}
 
-    @classmethod
-    def _est_proprietaire_reel(cls, conn: dict) -> bool:
-        pid = conn.get("pid")
-        if pid in (0, None):
-            return False
-        nom = str(conn.get("process") or "").strip().lower()
-        return nom not in cls._PSEUDO_PROCESS
+    def __init__(self, data: dict, lang: str = DEFAULT_LANG):
+        if not isinstance(data, dict):
+            raise _inattendu("snapshot", data, lang)
+        # Nettoyes ici, une fois : un nom de machine ou de process vient d'un
+        # fichier, et finit dans un terminal.
+        self.host = clean_changes_text(str(data.get("host") or "?"))
+        self._mesures = {champ: _nombre(data, champ, float, lang)
+                         for champ in ("cpu_pct", "disk_busy_pct", "mem_free_mb")}
+        self._par_port: dict[int, list[_Socket]] = {}
+        self._adresses: set[str] = set()
+        for c in _objets(data, "connections", lang):
+            ip = _norm_ip(str(c.get("local_ip") or ""))
+            self._adresses.add(ip)
+            pid = _nombre(c, "pid", int, lang)
+            process = clean_changes_text(str(c.get("process") or ""))
+            if pid and process.strip().lower() not in self._PSEUDO_PROCESS:
+                distant = (_norm_ip(str(c.get("remote_ip") or "")),
+                           _nombre(c, "remote_port", int, lang) or 0)
+                self._par_port.setdefault(_nombre(c, "local_port", int, lang), []).append(
+                    _Socket(ip, distant, process, pid))
+        self._cpu_by_pid = {
+            _nombre(p, "pid", int, lang): float(cpu) for p in _objets(data, "top_cpu", lang)
+            if (cpu := _nombre(p, "cpu_pct", float, lang)) is not None}
 
-    def _lookup(self, ip: str, port: int) -> Optional[dict]:
-        """Le PORT seul ne suffit pas : un port-forward local (VBoxHeadless,
+    @classmethod
+    def load(cls, path: str | Path, lang: str = DEFAULT_LANG) -> "HostSnapshot":
+        # utf-8-sig : PowerShell 5.1 ecrit l'UTF-8 avec BOM, json.loads
+        # s'etrangle dessus ; -sig tolere les deux formes.
+        try:
+            return cls(json.loads(Path(path).read_text(encoding="utf-8-sig")), lang)
+        except RecursionError as e:
+            raise ValueError(str(e)) from None
+
+    def _proprietaire(self, sig: FlowSignals) -> tuple[Optional[str], Optional[int]]:
+        """(process, pid) de la socket du flux, None pour ce qu'on ignore.
+
+        Le PORT seul ne suffit pas : un port-forward local (VBoxHeadless,
         ssh -L, docker-proxy) ecoute le meme numero qu'un service distant et
         se ferait attribuer le flux a tort (constate sur capture reelle).
-        L'IP locale doit correspondre a l'extremite du flux ; une ecoute
-        wildcard reste acceptee, une IP differente est rejetee."""
-        candidats = [c for c in self._by_local_port.get(port, [])
-                     if str(c.get("local_ip", "")) == ip
-                     or str(c.get("local_ip", "")) in self._WILDCARDS]
-        # Un vrai proprietaire d'abord : sur un port reutilise, la socket
-        # ESTABLISHED du process vivant doit primer sur un TIME_WAIT rattache
-        # a "Idle". A defaut, on retourne le candidat pseudo-process : les
-        # metriques machine (cpu, disque) restent utiles, seul le nom de
-        # process sera tu par context_for().
-        for c in candidats:
-            if self._est_proprietaire_reel(c):
-                return c
-        return candidats[0] if candidats else None
+        L'IP locale doit etre celle d'un bout du flux ; une ecoute wildcard
+        reste acceptee, une IP differente est rejetee.
+
+        Par ordre de preference : la socket de CE flux, reconnue a ses deux
+        bouts ; l'ecoute qui a pu l'accepter ; une autre connexion du meme
+        port, quand le flux etait deja fini a l'instant du snapshot. Cote
+        serveur d'abord, le cas le plus courant.
+        """
+        bouts = ((_norm_ip(sig.server), sig.sport), (_norm_ip(sig.client), sig.cport))
+        trouves: dict[tuple, set[tuple[str, int]]] = {}
+        for cote, ((ip, port), en_face) in enumerate(zip(bouts, bouts[::-1])):
+            # Le snapshot vient d'UNE machine. Si elle porte l'adresse d'en
+            # face et pas celle-ci, son ecoute wildcard sert un autre service.
+            ailleurs = en_face[0] in self._adresses and ip not in self._adresses
+            for s in self._par_port.get(port, []):
+                if s.ip == ip or (s.ip in self._WILDCARDS and not ailleurs):
+                    lien = 0 if s.distant == en_face else 2 if s.distant[1] else 1
+                    trouves.setdefault((lien, cote, s.ip != ip), set()).add((s.process, s.pid))
+        if not trouves:
+            return None, None
+        # Plusieurs workers d'un meme programme : son nom est sur, pas le pid.
+        # Plusieurs programmes : en nommer un serait un tirage au sort.
+        noms, pids = (set(x) for x in zip(*trouves[min(trouves)]))
+        if len(noms) > 1:
+            return None, None
+        return noms.pop(), pids.pop() if len(pids) == 1 else None
 
     def context_for(self, sig: FlowSignals) -> Optional[HostContext]:
-        """Le snapshot vient d'UNE machine : on matche (ip, port) locaux,
-        cote serveur (cas le plus courant) puis cote client."""
-        conn = (self._lookup(sig.server, sig.sport)
-                or self._lookup(sig.client, sig.cport))
-        # Pseudo-process (Idle/System/pid 0) : on TAIT le nom et le pid plutot
-        # que de presenter une non-information comme une attribution. Les
-        # metriques machine restent renseignees — elles, sont vraies.
-        if conn is not None and not self._est_proprietaire_reel(conn):
-            conn = None
-        pid = conn.get("pid") if conn else None
-        return HostContext(
-            host=self.host,
-            process=(conn or {}).get("process"),
-            pid=pid,
-            cpu_pct=self.data.get("cpu_pct"),
-            disk_busy_pct=self.data.get("disk_busy_pct"),
-            mem_free_mb=self.data.get("mem_free_mb"),
-            process_cpu_pct=self._cpu_by_pid.get(int(pid)) if pid else None,
-        )
+        # Sans proprietaire connu, les metriques machine restent renseignees :
+        # elles, sont vraies.
+        process, pid = self._proprietaire(sig)
+        return HostContext(host=self.host, process=process, pid=pid,
+                           process_cpu_pct=self._cpu_by_pid.get(pid) if pid else None,
+                           **self._mesures)
