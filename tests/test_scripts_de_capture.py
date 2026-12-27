@@ -197,6 +197,6 @@ def test_le_vrai_pktmon_rend_un_bundle_qui_se_lit(tmp_path, capfd):
     fini.set()
     assert code == 0, capfd.readouterr().err
     assert sorted(f.name for f in lot.iterdir()) == ["capture.pcapng", "snapshot.json"]
-    assert read_capture(lot / "capture.pcapng").stats.packets > 0
+    assert read_capture(lot / "capture.pcapng").stats.tcp > 0
     assert main(["analyze", str(lot / "capture.pcapng"),
                  "--snapshot", str(lot / "snapshot.json")]) in (0, 1)
