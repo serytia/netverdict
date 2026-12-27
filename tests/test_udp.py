@@ -13,6 +13,7 @@ un panneau AMBIGU et a faire passer le code retour a 1.
 
 from __future__ import annotations
 
+import itertools
 import socket
 
 import dpkt
@@ -152,6 +153,26 @@ def test_un_refus_administratif_nomme_l_equipement(tmp_path, udp_rules):
     assert vs[0].verdict == "RESEAU"
     assert vs[0].primary.rule.id == "udp-reject-icmp"
     assert vs[0].signals.icmp_from == "10.0.0.254"
+
+
+@pytest.mark.parametrize("ordre", list(itertools.permutations(range(4))))
+def test_chaque_preuve_nomme_l_emetteur_de_son_erreur(tmp_path, udp_rules, ordre):
+    """L'emetteur etait celui de la PREMIERE erreur : un hote injoignable
+    signale en route, puis « port ferme » venu du serveur, et le rapport
+    accusait le routeur d'avoir ferme le port."""
+    # Code ICMP de type 3 : hote injoignable, taille, refus, port ferme.
+    erreurs = [(1, "10.0.0.251"), (4, "10.0.0.252"), (13, "10.0.0.253"), (3, SERVEUR)]
+    v, = verdicts(tmp_path, [
+        udp(0.0, CLIENT, SERVEUR, 40000, 1812),
+        *(icmp_pour_udp(0.01 * i, erreurs[k][0], src=erreurs[k][1], ident=100 + 2 * i)
+          for i, k in enumerate(ordre, 1)),
+    ], udp_rules)
+    assert v.primary.rule.id == "udp-port-unreachable"
+    assert v.signals.icmp_from == SERVEUR and v.signals.icmp_count == 4
+    preuves = {m.rule.id: (m.evidence[0], m.remediation) for m in v.matches}
+    assert f"emis par {SERVEUR} pour" in preuves["udp-port-unreachable"][0]
+    for regle, qui in (("udp-reject-icmp", "10.0.0.253"), ("udp-mtu-blackhole", "10.0.0.252")):
+        assert f"emis par {qui} pour" in preuves[regle][0] and qui in preuves[regle][1]
 
 
 def test_fragmentation_requise_sur_un_gros_datagramme(tmp_path, udp_rules):
