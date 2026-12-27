@@ -129,12 +129,14 @@ $snapshot | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 $snap
 Start-Sleep -Seconds ([math]::Max(1, $DurationSec - [int]($DurationSec / 2)))
 pktmon stop | Out-Null
 Write-Host "Conversion etl -> pcapng..."
+$avant = (Get-Item -LiteralPath $pcap -ErrorAction SilentlyContinue).LastWriteTimeUtc
 $reponse = pktmon etl2pcap $etl -o $pcap
 $echec = $LASTEXITCODE
+$converti = Get-Item -LiteralPath $pcap -ErrorAction SilentlyContinue
 pktmon filter remove | Out-Null
 # Rate, la conversion laisse un pcapng vide, ou celui de la capture d'avant. La
 # trace, elle, est entiere : on la garde, avec la commande pour recommencer.
-if ($echec) {
+if ($echec -or -not $converti.Length -or $converti.LastWriteTimeUtc -eq $avant) {
     Stop-Capture "pktmon n'a pas converti la capture : $reponse`nElle reste dans $etl (pktmon etl2pcap `"$etl`" -o `"$pcap`")"
 }
 Remove-Item $etl -ErrorAction SilentlyContinue

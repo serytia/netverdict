@@ -99,7 +99,9 @@ function pktmon {
     }
     if ($args[0] -eq 'etl2pcap') {
         if ($env:NV_CAS -eq 'conversion') { $global:LASTEXITCODE = 1392; return 'fichier illisible' }
-        [IO.File]::WriteAllText($args[$args.IndexOf('-o') + 1], 'pcapng neuf')
+        if ($env:NV_CAS -eq 'rien') { return 'rien a convertir' }
+        $contenu = if ($env:NV_CAS -eq 'vide') { '' } else { 'pcapng neuf' }
+        [IO.File]::WriteAllText($args[$args.IndexOf('-o') + 1], $contenu)
     }
 }
 function Get-Process { [pscustomobject]@{ Id = 4242; ProcessName = 'essai' } }
@@ -145,6 +147,10 @@ def test_une_capture_windows_reussie_rend_0(tmp_path):
 @pytest.mark.parametrize(("cas", "admin", "phrase", "trace_gardee"), [
     ("demarrage", "$true", "n'a pas demarre, rien n'est capture : deja en cours", False),
     ("conversion", "$true", "n'a pas converti la capture : fichier illisible", True),
+    # Code 0, mais rien de neuf : l'ancien fichier passait pour la capture, et
+    # la trace qui la contient etait effacee.
+    ("rien", "$true", "n'a pas converti la capture : rien a convertir", True),
+    ("vide", "$true", "n'a pas converti la capture", True),
     ("", "$false", "console Administrateur", False),
 ])
 def test_une_panne_de_pktmon_rend_2_et_se_dit(tmp_path, cas, admin, phrase, trace_gardee):
