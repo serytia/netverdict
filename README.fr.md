@@ -246,6 +246,8 @@ noms DNS resolus, et — quand des sources hote sont fournies — noms de proces
 noms d'utilisateurs, ainsi que **le corps de chaque ligne de journal** passee
 par `--events` / `--syslog` / `--audit` / `--changes`. Voir
 [SECURITY.md](https://github.com/serytia/netverdict/blob/main/SECURITY.md).
+Avec `--json`, la synthese sort sur la sortie d'erreur : la sortie standard
+ne porte que le JSON.
 
 ## DNS : le temps que le TCP ne peut pas montrer
 
@@ -347,7 +349,7 @@ un avec les extras installes, un sur le paquet construit.
 
 ## Statut de validation
 
-- **Valide** : 932 tests automatises, verts sur Linux, Windows et macOS
+- **Valide** : plus de 1 100 tests automatises, verts sur Linux, Windows et macOS
   (Python 3.11 a 3.13) et sous fuseau decale ; selon la plateforme et les
   extras installes, quelques-uns sont ignores.
 - **Valide au kernel** : 8 scenarios de panne reproduits par un vrai noyau
@@ -560,7 +562,10 @@ imagine ; l'execution reelle decrit celui qui existe.
   materiel (TSO, GSO, GRO) peut couper les memes octets differemment a
   chaque point de capture, et `compare` annonce alors une perte qui n'a pas
   eu lieu. Desactiver ce decoupage sur les interfaces de capture, ou prendre
-  un verdict RESEAU de `compare` comme une piste a confirmer.
+  un verdict RESEAU de `compare` comme une piste a confirmer. Il en va de meme
+  quand les deux captures ne couvrent pas la meme duree : ce qu'une connexion
+  a echange avant le debut de la seconde, ou apres sa fin, peut etre compte
+  comme perdu.
 - Les doublons de capture (la meme trame vue deux fois par
   `tcpdump -i any` sur un hote a pont ou a sous-interface VLAN) sont ecartes
   quand deux paquets sont identiques dans tout ce qui en a ete lu, a moins de

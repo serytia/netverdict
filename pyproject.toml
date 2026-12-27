@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "netverdict"
-version = "0.11.0"
+version = "0.11.1"
 description = "Network incident triage: the packet capture says whether the problem is the network, the application or the host — with evidence and a suggested fix."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -40,7 +40,9 @@ dependencies = [
     # c'est le coeur de la valeur de l'outil, pas un cout accidentel.
     "dpkt>=1.9.8",
     "rich>=13.0",
-    "pyyaml>=6.0",
+    # 6.0.4 seule lit `<<: [*a, *b]` a l'envers (le second modele l'emporte) :
+    # une regle personnelle changerait de verdict selon la version installee.
+    "pyyaml>=6.0,!=6.0.4",
     # Windows n'embarque PAS la base IANA : sans tzdata, --syslog-tz
     # Europe/Paris echoue apres un `pip install` nu, alors que l'aide et le
     # README annoncent ce format au meme rang que les autres.

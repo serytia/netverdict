@@ -243,6 +243,8 @@ report contains more than verdicts: IP addresses, ports, resolved DNS names,
 and — when host sources are used — process names, usernames, and **the
 message body of every timeline entry** you passed with `--events` /
 `--syslog` / `--audit` / `--changes`. See [SECURITY.md](https://github.com/serytia/netverdict/blob/main/SECURITY.md).
+With `--json`, the narrative summary goes to standard error: standard output
+carries nothing but the JSON.
 
 ## How it works
 
@@ -278,7 +280,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 932 automated tests, green on Linux, Windows and macOS
+- **Validated**: over 1,100 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone; depending on the
   platform and the installed extras, a few are skipped.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
@@ -486,6 +488,9 @@ the tool you imagine; real execution describes the one that exists.
   can cut the same bytes differently at each capture point, and `compare`
   then reports a loss that did not happen. Disable offload on the capture
   interfaces, or treat a NETWORK verdict from `compare` as a lead to confirm.
+  The same goes for two captures that do not cover the same time span: what a
+  connection exchanged before the second one started, or after it stopped, can
+  be counted as lost.
 - Capture duplicates (the same frame seen twice by `tcpdump -i any` on a
   host with a bridge or a VLAN sub-interface) are dropped when two packets
   are identical in everything that was read and less than 100 µs apart. Two

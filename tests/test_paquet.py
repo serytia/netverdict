@@ -97,3 +97,23 @@ def test_cmd_capture_ne_cherche_plus_a_cote_du_paquet(monkeypatch, capsys):
     assert script.is_file(), "le script vise doit exister"
     assert script.parent == RACINE_PAQUET / "capture", (
         f"resolu vers {script.parent}, attendu dans le paquet")
+
+
+def test_dans_une_fusion_yaml_le_premier_modele_l_emporte(tmp_path):
+    """La norme donne la priorite au premier (https://yaml.org/type/merge) ;
+    PyYAML 6.0.4 la donnait au second. D'ou l'exclusion dans pyproject.toml :
+    ce test la garde honnete pour les versions a venir."""
+    from netverdict.rules.engine import load_rules
+
+    regles = tmp_path / "regles.yaml"
+    regles.write_text(
+        "modeles:\n"
+        "  - &reseau {verdict: RESEAU, confidence: haute}\n"
+        "  - &hote {verdict: HOTE, priority: 77}\n"
+        "rules:\n"
+        "  - <<: [*reseau, *hote]\n"
+        "    id: maison\n"
+        "    title: t\n"
+        "    when: ['syn_count > 0']\n", encoding="utf-8")
+    maison = next(r for r in load_rules([regles]) if r.id == "maison")
+    assert (maison.verdict, maison.confidence, maison.priority) == ("RESEAU", "haute", 77)
