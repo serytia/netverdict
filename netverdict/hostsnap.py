@@ -20,6 +20,7 @@ Format attendu (snapshot.json) :
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -63,11 +64,9 @@ def _inattendu(champ: str, valeur, lang: str) -> ValueError:
 
 
 def _objets(data: dict, champ: str, lang: str) -> list[dict]:
-    """Une liste d'objets, vide si le champ manque. PowerShell 5.1 ecrit
-    [null] la ou il n'y avait rien a lister."""
-    brut = data.get(champ)
-    if brut is None:
-        return []
+    """Une liste d'objets, vide si le champ manque ou s'il est vide.
+    PowerShell 5.1 ecrit [null] la ou il n'y avait rien a lister."""
+    brut = data.get(champ) or []
     if isinstance(brut, list):
         lus = [o for o in brut if o is not None]
         if all(isinstance(o, dict) for o in lus):
@@ -77,26 +76,42 @@ def _objets(data: dict, champ: str, lang: str) -> list[dict]:
 
 def _nombre(objet: dict, champ: str, en: type, lang: str):
     """Le champ, None s'il manque. Un nombre reste comme il est ecrit (12 ne
-    devient pas 12.0 dans le JSON rendu), un texte est converti."""
+    devient pas 12.0 dans le JSON rendu), un texte est converti. « NaN » et
+    l'infini ne mesurent rien, et n'ont pas d'ecriture en JSON."""
     v = objet.get(champ)
     if v is None or v == "":
         return None
     try:
         n = en(v)
+        if not math.isfinite(n):
+            return None
     except (TypeError, ValueError, OverflowError):
         raise _inattendu(champ, v, lang) from None
-    return n if isinstance(v, str) else v
+    return v if type(v) is int else n
+
+
+def _nom(objet: dict, champ: str, lang: str) -> str:
+    """Un nom ou une adresse, "" s'il manque. Nettoye ici, une fois : il vient
+    d'un fichier, et finit dans un terminal."""
+    v = objet.get(champ) or ""
+    if isinstance(v, (dict, list)):
+        raise _inattendu(champ, v, lang)
+    return clean_changes_text(str(v))
 
 
 class _Socket(NamedTuple):
     ip: str
-    distant: tuple[str, int]           # port 0 : la socket ecoute
+    distant: tuple[str, int]           # port 0 : reliee a personne
+    reservee: bool                     # « Bound » : n'ecoute pas non plus
     process: str
     pid: int
 
 
 class HostSnapshot:
-    _WILDCARDS = {"0.0.0.0", "::", ""}
+    # Les ecoutes sur toutes les adresses, par ordre de preference, pour un
+    # flux IPv6 ou non : 0.0.0.0 n'accepte pas d'IPv6, « :: » prend souvent les
+    # deux mais cede l'IPv4 a une socket qui ne fait que cela.
+    _PARTOUT = {False: ("0.0.0.0", "::", ""), True: ("::", "")}
 
     # Une socket sans process proprietaire : TIME_WAIT/CLOSE_WAIT survivent au
     # process qui les a ouvertes, et l'OS les rattache alors a un pseudo-
@@ -110,26 +125,28 @@ class HostSnapshot:
     def __init__(self, data: dict, lang: str = DEFAULT_LANG):
         if not isinstance(data, dict):
             raise _inattendu("snapshot", data, lang)
-        # Nettoyes ici, une fois : un nom de machine ou de process vient d'un
-        # fichier, et finit dans un terminal.
-        self.host = clean_changes_text(str(data.get("host") or "?"))
+        self.host = _nom(data, "host", lang) or "?"
         self._mesures = {champ: _nombre(data, champ, float, lang)
                          for champ in ("cpu_pct", "disk_busy_pct", "mem_free_mb")}
         self._par_port: dict[int, list[_Socket]] = {}
         self._adresses: set[str] = set()
         for c in _objets(data, "connections", lang):
-            ip = _norm_ip(str(c.get("local_ip") or ""))
-            self._adresses.add(ip)
-            pid = _nombre(c, "pid", int, lang)
-            process = clean_changes_text(str(c.get("process") or ""))
-            if pid and process.strip().lower() not in self._PSEUDO_PROCESS:
-                distant = (_norm_ip(str(c.get("remote_ip") or "")),
-                           _nombre(c, "remote_port", int, lang) or 0)
-                self._par_port.setdefault(_nombre(c, "local_port", int, lang), []).append(
-                    _Socket(ip, distant, process, pid))
-        self._cpu_by_pid = {
-            _nombre(p, "pid", int, lang): float(cpu) for p in _objets(data, "top_cpu", lang)
-            if (cpu := _nombre(p, "cpu_pct", float, lang)) is not None}
+            # Tout est lu avant d'ecarter la ligne : une valeur illisible se
+            # dit, meme la ou personne ne tient la socket.
+            port, pid = (_nombre(c, champ, int, lang) for champ in ("local_port", "pid"))
+            s = _Socket(ip=_norm_ip(_nom(c, "local_ip", lang)),
+                        distant=(_norm_ip(_nom(c, "remote_ip", lang)),
+                                 _nombre(c, "remote_port", int, lang) or 0),
+                        reservee=_nom(c, "state", lang).lower() == "bound",
+                        process=_nom(c, "process", lang), pid=pid)
+            self._adresses.add(s.ip)
+            if pid and s.process.strip().lower() not in self._PSEUDO_PROCESS:
+                self._par_port.setdefault(port, []).append(s)
+        self._cpu_by_pid = {}
+        for p in _objets(data, "top_cpu", lang):
+            pid, cpu = _nombre(p, "pid", int, lang), _nombre(p, "cpu_pct", float, lang)
+            if cpu is not None:
+                self._cpu_by_pid[pid] = float(cpu)
 
     @classmethod
     def load(cls, path: str | Path, lang: str = DEFAULT_LANG) -> "HostSnapshot":
@@ -151,8 +168,8 @@ class HostSnapshot:
 
         Par ordre de preference : la socket de CE flux, reconnue a ses deux
         bouts ; l'ecoute qui a pu l'accepter ; une autre connexion du meme
-        port, quand le flux etait deja fini a l'instant du snapshot. Cote
-        serveur d'abord, le cas le plus courant.
+        port, quand le flux etait deja fini a l'instant du snapshot ; un port
+        seulement reserve. Cote serveur d'abord, le cas le plus courant.
         """
         bouts = ((_norm_ip(sig.server), sig.sport), (_norm_ip(sig.client), sig.cport))
         trouves: dict[tuple, set[tuple[str, int]]] = {}
@@ -160,10 +177,12 @@ class HostSnapshot:
             # Le snapshot vient d'UNE machine. Si elle porte l'adresse d'en
             # face et pas celle-ci, son ecoute wildcard sert un autre service.
             ailleurs = en_face[0] in self._adresses and ip not in self._adresses
+            ici = (ip,) if ailleurs else (ip, *self._PARTOUT[":" in ip])
             for s in self._par_port.get(port, []):
-                if s.ip == ip or (s.ip in self._WILDCARDS and not ailleurs):
-                    lien = 0 if s.distant == en_face else 2 if s.distant[1] else 1
-                    trouves.setdefault((lien, cote, s.ip != ip), set()).add((s.process, s.pid))
+                if s.ip in ici:
+                    lien = (0 if s.distant == en_face else 2 if s.distant[1]
+                            else 3 if s.reservee else 1)
+                    trouves.setdefault((lien, cote, ici.index(s.ip)), set()).add((s.process, s.pid))
         if not trouves:
             return None, None
         # Plusieurs workers d'un meme programme : son nom est sur, pas le pid.
