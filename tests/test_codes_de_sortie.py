@@ -185,6 +185,7 @@ def _faux_sdk(monkeypatch, envoi, a_la_creation=None):
     """Le SDK anthropic n'est pas installe avec les essais : un module qui a
     les memes erreurs, et dont la requete fait `envoi()`."""
     sdk = types.ModuleType("anthropic")
+    sdk.demandes = []
     sdk.AnthropicError = type("AnthropicError", (Exception,), {})
     sdk.APIStatusError = type("APIStatusError", (sdk.AnthropicError,), {})
     sdk.AuthenticationError = type("AuthenticationError", (sdk.APIStatusError,), {})
@@ -194,11 +195,13 @@ def _faux_sdk(monkeypatch, envoi, a_la_creation=None):
         def __init__(self):
             if a_la_creation:
                 raise a_la_creation(sdk)
-            messages = types.SimpleNamespace(create=lambda **k: envoi(sdk))
+            messages = types.SimpleNamespace(
+                create=lambda **k: sdk.demandes.append(k) or envoi(sdk))
             self.beta = types.SimpleNamespace(messages=messages)
 
     sdk.Anthropic = Anthropic
     monkeypatch.setitem(sys.modules, "anthropic", sdk)
+    return sdk
 
 
 def _leve(erreur):
@@ -240,6 +243,32 @@ def test_avec_json_l_explication_sort_a_part(monkeypatch, capsys, fixtures):
     assert sortie.err == "Le chemin est sain.\n\n"
     assert main(["analyze", str(fixtures["clean"]), "--explain"]) == 0
     assert capsys.readouterr().out.endswith("Le chemin est sain.\n\n")
+
+
+def test_la_demande_passe_avec_le_plus_vieux_sdk_accepte(monkeypatch, capsys, fixtures):
+    """`anthropic>=0.60` : un parametre que ce SDK ne connait pas serait un
+    TypeError. Les parametres recents passent donc par extra_body, et la limite
+    reste sous celle au-dela de laquelle le SDK exige le streaming."""
+    bloc = types.SimpleNamespace(type="text", text="Le chemin est sain.")
+    sdk = _faux_sdk(monkeypatch, lambda s: types.SimpleNamespace(stop_reason="end_turn", content=[bloc]))
+    assert main(["analyze", str(fixtures["clean"]), "--explain", "--json"]) == 0
+    [demande] = sdk.demandes
+    assert set(demande) == {"model", "max_tokens", "betas", "system", "messages", "extra_body"}
+    assert demande["max_tokens"] <= 128_000 * 10 // 60
+    # L'effort se pose : son defaut change d'un modele a l'autre.
+    assert demande["extra_body"]["output_config"] == {"effort": "medium"}
+    assert demande["extra_body"]["fallbacks"] == "default"
+
+
+def test_une_reponse_sans_texte_se_dit(monkeypatch, capsys, fixtures):
+    """La reflexion compte dans max_tokens : si elle prend tout, il ne reste
+    pas un mot de synthese, et une ligne vide ne dit rien au lecteur."""
+    pensee = types.SimpleNamespace(type="thinking", thinking="", signature="x")
+    _faux_sdk(monkeypatch, lambda s: types.SimpleNamespace(stop_reason="max_tokens", content=[pensee]))
+    assert main(["analyze", str(fixtures["clean"]), "--explain", "--json"]) == 0
+    sortie = capsys.readouterr()
+    assert json.loads(sortie.out)["flows"]
+    assert sortie.err.startswith("[--explain unavailable] The model returned no text.")
 
 
 # ------------------------------------------------------------------- sortie

@@ -244,6 +244,10 @@ report contains more than verdicts: IP addresses, ports, resolved DNS names,
 and — when host sources are used — process names, usernames, and **the
 message body of every timeline entry** you passed with `--events` /
 `--syslog` / `--audit` / `--changes`. See [SECURITY.md](https://github.com/serytia/netverdict/blob/main/SECURITY.md).
+The model it calls, Claude Opus 5.6, requires Anthropic's 30-day data
+retention. An organization with zero data retention gets an API error instead
+of the summary, unless Anthropic has cleared it for that model; the report
+itself is unaffected.
 With `--json`, the narrative summary goes to standard error: standard output
 carries nothing but the JSON.
 

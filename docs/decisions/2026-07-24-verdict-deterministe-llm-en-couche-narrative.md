@@ -33,6 +33,7 @@ la mauvaise direction).
 - Les regles doivent etre maintenues a la main — c'est un atout (elles sont
   la connaissance metier encodee) mais ca borne la couverture aux cas connus.
   Le fallback AMBIGU + "quoi capturer ensuite" assume les trous.
-- `--explain` suit les recommandations Claude API : claude-opus-5, fallback
+- `--explain` suit les recommandations Claude API : claude-opus-5-6 depuis la
+  0.11.1 (claude-opus-5 a l'origine), effort pose dans la requete, fallback
   serveur actif (les rapports d'analyse reseau peuvent declencher de faux
   positifs des classificateurs cyber), SDK optionnel via l'extra [explain].

@@ -909,6 +909,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "en": "The request was declined by the model's safeguards. The "
               "verdicts and fixes in the report remain valid as they are.",
     },
+    "explain.empty": {
+        "fr": "Le modele n'a rendu aucun texte. Les verdicts et remediations "
+              "du rapport restent valables tels quels.",
+        "en": "The model returned no text. The verdicts and fixes in the "
+              "report remain valid as they are.",
+    },
     "explain.user_prompt": {
         "fr": "Rapport netverdict a expliquer :\n\n{report}",
         "en": "netverdict report to explain:\n\n{report}",

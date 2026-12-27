@@ -248,6 +248,10 @@ noms DNS resolus, et — quand des sources hote sont fournies — noms de proces
 noms d'utilisateurs, ainsi que **le corps de chaque ligne de journal** passee
 par `--events` / `--syslog` / `--audit` / `--changes`. Voir
 [SECURITY.md](https://github.com/serytia/netverdict/blob/main/SECURITY.md).
+Le modele appele, Claude Opus 5.6, exige la conservation des donnees pendant
+30 jours chez Anthropic. Une organisation sans conservation (« zero data
+retention ») recoit une erreur d'API a la place de la synthese, sauf accord
+d'Anthropic pour ce modele ; le rapport, lui, ne change pas.
 Avec `--json`, la synthese sort sur la sortie d'erreur : la sortie standard
 ne porte que le JSON.
 
