@@ -122,7 +122,7 @@ def _index_segments(flux) -> dict[tuple, list[float]]:
     return index
 
 
-def _segments_aux_deux_points(flux_a: list, flux_b: list) -> tuple[dict, dict]:
+def _segments_aux_deux_points(par_a: list[dict], par_b: list[dict]) -> tuple[dict, dict]:
     """Les segments d'un quadruplet en A et en B, toutes connexions confondues.
 
     Un port client reutilise porte plusieurs connexions. N'en comparer qu'une
@@ -134,7 +134,6 @@ def _segments_aux_deux_points(flux_a: list, flux_b: list) -> tuple[dict, dict]:
     a ce moment-la. Un RST ne le prouve pas, un pare-feu entre les deux points
     en emet aussi. Quand rien n'a ete recu, elle reste : elle s'est perdue.
     """
-    par_a, par_b = ([_index_segments(f) for f in flux] for flux in (flux_a, flux_b))
     fusions = []
     for ici, en_face, recu in ((par_a, par_b, "s2c"), (par_b, par_a, "c2s")):
         vus_en_face = set().union(*en_face)
@@ -210,6 +209,21 @@ def estimer_horloges(idx_a: dict[tuple, list[float]],
     return (offset, latence_ms)
 
 
+def _horloges_du_port(par_a: list[dict], idx_a: dict, idx_b: dict,
+                      ) -> tuple[Optional[float], Optional[float]]:
+    """estimer_horloges() sur la derniere connexion du port qui le permet.
+
+    Une seule, car les horloges derivent, ou sont remises a l'heure : l'aller
+    pris dans une connexion et le retour dans la suivante comptaient cet ecart
+    comme de la latence."""
+    for connexion in reversed(par_a):
+        estimation = estimer_horloges(
+            {cle: idx_a[cle] for cle in connexion if cle in idx_a}, idx_b)
+        if estimation[0] is not None:
+            return estimation
+    return (None, None)
+
+
 def comparer(chemin_a: str | Path, chemin_b: str | Path,
              lang: str = DEFAULT_LANG) -> tuple[list[ComparaisonFlux], dict]:
     """comparer_captures(), a partir des deux fichiers."""
@@ -243,8 +257,10 @@ def comparer_captures(cap_a: Capture, cap_b: Capture, lang: str = DEFAULT_LANG,
 
     resultats: list[ComparaisonFlux] = []
     for cle in communs:
-        idx_a, idx_b = _segments_aux_deux_points(flux_a[cle], flux_b[cle])
-        offset, latence = estimer_horloges(idx_a, idx_b)
+        par_a, par_b = ([_index_segments(f) for f in flux[cle]]
+                        for flux in (flux_a, flux_b))
+        idx_a, idx_b = _segments_aux_deux_points(par_a, par_b)
+        offset, latence = _horloges_du_port(par_a, idx_a, idx_b)
 
         comp = ComparaisonFlux(cle=cle, offset_horloge_s=offset,
                                latence_reseau_ms=latence)

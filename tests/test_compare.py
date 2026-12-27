@@ -188,6 +188,18 @@ def test_une_connexion_finie_avant_l_autre_capture_n_est_pas_une_perte(tmp_path)
     assert _verdict(tmp_path, APRES, _decaler(AVANT + APRES, 0, 0.0002)) == sain
 
 
+def test_l_horloge_se_lit_sur_une_seule_connexion(tmp_path):
+    """L'aller pris dans une connexion et le retour dans la suivante : la remise
+    a l'heure du serveur entre les deux passait pour 250 ms de latence."""
+    ack_repete = [*AVANT[:2], (AVANT[1][0] + 0.003, AVANT[1][1]), *AVANT[2:]]
+    a, b = tmp_path / "a.pcap", tmp_path / "b.pcap"
+    write_pcap(a, ack_repete + APRES)
+    write_pcap(b, _decaler(ack_repete, 0) + _decaler(APRES, 0.5))
+    (flux,), _ = comparer(a, b)
+    assert flux.latence_reseau_ms == pytest.approx(1.0, abs=0.01)
+    assert flux.offset_horloge_s == pytest.approx(0.5, abs=0.001)
+
+
 def test_deux_captures_sans_une_connexion_commune_ne_concluent_pas(tmp_path):
     assert _verdict(tmp_path, AVANT, _decaler(APRES, 0, 0.0002)) == ("AMBIGU", [])
 
