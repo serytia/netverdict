@@ -188,6 +188,17 @@ def test_une_connexion_finie_avant_l_autre_capture_n_est_pas_une_perte(tmp_path)
     assert _verdict(tmp_path, APRES, _decaler(AVANT + APRES, 0, 0.0002)) == sain
 
 
+def test_le_refus_d_une_tentative_n_est_pas_celui_d_une_autre(tmp_path):
+    """Un pare-feu refuse la premiere tentative ; le refus de la seconde, venu
+    du serveur, se perd au retour. Les deux RST portent le numero 0."""
+    syn = [_tcp(t, CLIENT, SERVER, 51000, 80, TH_SYN, seq=isn) for t, isn in ((0.0, 100), (2.0, 8000))]
+    rst = [_tcp(t, SERVER, CLIENT, 80, 51000, TH_RST | TH_ACK, ack=isn + 1)
+           for t, isn in ((0.004, 100), (2.002, 8000))]
+    amont = [syn[0], rst[0], syn[1]]
+    assert _verdict(tmp_path, amont, [*syn, rst[1]]) == ("RESEAU", [(2, 0), (1, 1)])
+    assert _verdict(tmp_path, amont, amont) == ("RAS", [(2, 0), (1, 0)])
+
+
 def test_l_horloge_se_lit_sur_une_seule_connexion(tmp_path):
     """L'aller pris dans une connexion et le retour dans la suivante : la remise
     a l'heure du serveur entre les deux passait pour 250 ms de latence."""

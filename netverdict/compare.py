@@ -108,16 +108,21 @@ class ComparaisonFlux:
 
 
 def _index_segments(flux) -> dict[tuple, list[float]]:
-    """{(sens, seq, taille, drapeaux) -> [horodatages]} pour un flux.
+    """{(sens, seq, taille, drapeaux, refus) -> [horodatages]} pour un flux.
 
     Une liste et non un instant : une retransmission produit la meme cle, et
     leur NOMBRE de chaque cote est justement l'information utile.
+
+    refus : l'acquittement d'un RST. Ceux qui refusent un SYN portent tous le
+    numero 0 ; sans lui, le refus d'une tentative passait pour celui d'une
+    autre, et sa perte ne se voyait pas.
     """
     index: dict[tuple, list[float]] = {}
     for op in flux.pkts:
         p = op.pkt
         cle = ("c2s" if op.from_client else "s2c", p.seq, p.payload_len,
-               p.flags & _FLAGS_SIGNIFIANTS)
+               p.flags & _FLAGS_SIGNIFIANTS,
+               p.ack if p.flags & dpkt.tcp.TH_RST else 0)
         index.setdefault(cle, []).append(p.ts)
     return index
 
@@ -140,7 +145,7 @@ def _segments_aux_deux_points(par_a: list[dict], par_b: list[dict]) -> tuple[dic
         fusion: dict[tuple, list[float]] = {}
         for index in ici:
             passee = any(sens == recu and not drapeaux & dpkt.tcp.TH_RST
-                         for sens, _, _, drapeaux in index)
+                         for sens, _, _, drapeaux, _ in index)
             if passee and vus_en_face.isdisjoint(index):
                 continue
             for cle, ts in index.items():
