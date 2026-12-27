@@ -100,6 +100,19 @@ def _baseline(counts: list[int]) -> float:
     return float(median(sorted(counts)[:-2]))
 
 
+def _d_un_trait(voisines: Iterable[TimelineEvent], heure: float,
+                silence: float) -> list[TimelineEvent]:
+    """Les lignes voisines, en s'eloignant de `heure`, jusqu'au premier long
+    silence."""
+    suite: list[TimelineEvent] = []
+    for e in voisines:
+        if abs(e.ts - heure) > silence:
+            break
+        suite.append(e)
+        heure = e.ts
+    return suite
+
+
 def _lignes_de_la_rafale(avant: list[TimelineEvent], chauds: list[list[TimelineEvent]],
                          apres: list[TimelineEvent], seuil: float,
                          bucket_s: int) -> list[TimelineEvent]:
@@ -109,8 +122,11 @@ def _lignes_de_la_rafale(avant: list[TimelineEvent], chauds: list[list[TimelineE
     faisait dire « commencee pendant le scan » d'une rafale venue 41 s apres.
     Elle commence a la ligne ou le compte a pris le plus de retard sur le
     rythme du seuil, et finit a celle ou il a pris le plus d'avance. On regarde
-    un seau de plus de chaque cote, reste froid : elle a pu y commencer.
+    un seau de plus de chaque cote, reste froid : elle a pu y commencer. Pas
+    au-dela d'un silence d'un demi-seau : ce serait une autre rafale.
     """
+    avant = _d_un_trait(reversed(avant), chauds[0][0].ts, bucket_s / 2)[::-1]
+    apres = _d_un_trait(apres, chauds[-1][-1].ts, bucket_s / 2)
     lignes = [*avant, *(e for seau in chauds for e in seau), *apres]
     heures = [e.ts for e in lignes]
 
@@ -119,15 +135,13 @@ def _lignes_de_la_rafale(avant: list[TimelineEvent], chauds: list[list[TimelineE
 
     # Coupe la ou il resterait trop peu de lignes pour faire une rafale, un
     # seau n'est pas coupe : ses lignes n'en font une qu'ensemble.
-    fin_du_premier = len(avant) + len(chauds[0])
-    debut = min(range(fin_du_premier), key=avance)
-    if fin_du_premier - debut < seuil:
+    fin_des_chauds = len(lignes) - len(apres)
+    debut = min(range(len(avant) + len(chauds[0])), key=avance)
+    if fin_des_chauds - debut < seuil:
         debut = len(avant)
-    fin_du_dernier = len(lignes) - len(apres)
-    debut_du_dernier = fin_du_dernier - len(chauds[-1])
-    fin = max(range(debut_du_dernier, len(lignes)), key=avance) + 1
-    if fin - max(debut, debut_du_dernier) < seuil:
-        fin = fin_du_dernier
+    fin = max(range(fin_des_chauds - len(chauds[-1]), len(lignes)), key=avance) + 1
+    if fin - debut < seuil:
+        fin = fin_des_chauds
     # Le syslog date a la seconde, et une rafale ne remplit pas sa premiere ni
     # sa derniere : leurs quelques lignes en sont.
     return lignes[bisect_left(heures, heures[debut] - 1.0):

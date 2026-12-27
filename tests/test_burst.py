@@ -254,11 +254,21 @@ def test_deux_rafales_ne_se_partagent_pas_les_lignes_qui_les_separent():
     assert (b.ts, b.end, b.lines) == (T0 + 470, T0 + 490, 300)
 
 
-def test_des_lignes_suivies_d_un_long_silence_ne_sont_pas_la_rafale():
-    """45 lignes, 45 s sans rien, puis 210 erreurs : datee des 45 premieres,
+@pytest.mark.parametrize("n", [45, 160])
+def test_des_lignes_suivies_d_un_long_silence_ne_sont_pas_la_rafale(n):
+    """Quelques lignes, 40 s sans rien, puis 210 erreurs : datee des premieres,
     la rafale passait pour contemporaine d'un scan fini depuis 25 s."""
-    r, = detect_bursts(_calme(2, 5) + _serre(315, 45) + _serre(360, 210, 42))
+    r, = detect_bursts(_calme(2, 5) + _serre(315, n) + _serre(360, 210, 42))
     assert (r.ts, r.end, r.lines) == (T0 + 360, T0 + 365, 210)
+
+
+def test_une_rafale_ne_prend_pas_le_debut_de_la_suivante():
+    """La seconde commence si fort, 30 s apres la premiere, que le tout reste
+    au-dessus du rythme du seuil malgre le silence."""
+    a, b = detect_bursts(_calme(2, 5) + _serre(410, 210, 21) + _serre(450, 180, 12)
+                         + _serre(465, 15, 1) + _serre(480, 210, 21))
+    assert (a.ts, a.end, a.lines) == (T0 + 410, T0 + 420, 210)
+    assert (b.ts, b.end, b.lines) == (T0 + 450, T0 + 490, 405)
 
 
 def test_un_bruit_de_fond_regulier_n_est_pas_la_rafale():
@@ -286,6 +296,14 @@ def test_une_minute_n_est_pas_coupee_des_deux_cotes_sous_le_seuil(pic, fin, lign
     """Chaque bord se retire sans passer sous le seuil, mais pas les deux."""
     r, = detect_bursts(_serre(0, 10) + _serre(30, pic, 1000) + _serre(59, 10))
     assert (r.ts, r.end, r.lines) == (T0 + 30, T0 + fin, lignes)
+
+
+@pytest.mark.parametrize("debut", [45, 29])
+def test_une_rafale_de_deux_minutes_se_date_a_ses_deux_bouts(debut):
+    """600 lignes, dont moins de 200 dans la premiere minute, ou la derniere :
+    c'est toute la rafale qui doit depasser le seuil, pas chaque minute."""
+    r, = detect_bursts(_calme(10, 25) + _serre(20 * 60 + debut, 600, 13))
+    assert (r.ts, r.end) == (T0 + 20 * 60 + debut, T0 + 20 * 60 + debut + 47)
 
 
 # --- 3. Non-regression sur le corpus de demonstration -----------------------
