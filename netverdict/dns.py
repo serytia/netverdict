@@ -37,8 +37,6 @@ import struct
 from dataclasses import asdict, dataclass, field
 from typing import Iterable, Optional
 
-import dpkt
-
 from .timeline import _clean
 
 # En-tete DNS (RFC 1035 §4.1.1) : id, flags, qdcount, ancount, nscount, arcount.
@@ -88,7 +86,7 @@ CAPTURE_TAIL_S = 5.0
 RCODES = {
     0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP",
     5: "REFUSED", 6: "YXDOMAIN", 7: "YXRRSET", 8: "NXRRSET", 9: "NOTAUTH",
-    10: "NOTZONE", 16: "BADVERS",
+    10: "NOTZONE", 16: "BADVERS", 23: "BADCOOKIE",
 }
 
 QTYPES = {
@@ -179,25 +177,57 @@ def _read_question(buf: bytes) -> tuple[Optional[str], Optional[int]]:
     return nom, qtype
 
 
-def _read_answers(buf: bytes) -> tuple[list[str], bool]:
-    """Adresses des enregistrements A/AAAA. Necessite le message ENTIER : les
-    enregistrements utilisent la compression de noms, qui pointe en arriere
-    dans le message. Rend ([], False) des que dpkt refuse - jamais une liste
-    partielle presentee comme complete."""
+def _apres_nom(buf: bytes, pos: int) -> int:
+    """La position qui suit un nom. Un pointeur de compression le termine."""
+    while 0 < (n := buf[pos]) < 0x40:
+        pos += 1 + n
+    if 0x40 <= n < 0xC0:
+        raise IndexError("etiquette DNS inconnue")
+    return pos + (2 if n else 1)
+
+
+def _enregistrement(buf: bytes, pos: int) -> tuple[int, int, bytes, int]:
+    """(type, ttl, donnees, position suivante) de l'enregistrement a `pos`."""
+    pos = _apres_nom(buf, pos)
+    rtype, _classe, ttl, taille = struct.unpack_from("!HHIH", buf, pos)
+    fin = pos + 10 + taille
+    if fin > len(buf):
+        raise IndexError("enregistrement DNS coupe")
+    return rtype, ttl, buf[pos + 10:fin], fin
+
+
+def _read_records(buf: bytes, qd: int, an: int, suite: int,
+                  ) -> tuple[list[str], bool, int]:
+    """(adresses A/AAAA, reponses lues jusqu'au bout, haut du code de reponse).
+
+    Lus a la main eux aussi : `dpkt.dns` refuse tout le message des qu'UN type
+    lui est inconnu, et la signature DNSSEC (RRSIG) d'une reponse lui coutait
+    ses adresses - le flux qui suivait perdait son nom. Illisible, la liste est
+    vide : jamais une liste partielle presentee comme complete.
+
+    `suite` compte les enregistrements des deux dernieres sections. C'est la
+    que l'EDNS (RFC 6891) range les huit bits de poids fort du code de reponse,
+    sans lesquels BADVERS se lisait NOERROR."""
+    adresses: list[str] = []
+    lisible, haut = False, 0
     try:
-        d = dpkt.dns.DNS(buf)
-    except Exception:
-        return [], False
-    out: list[str] = []
-    for rr in getattr(d, "an", []) or []:
-        try:
-            if rr.type == dpkt.dns.DNS_A:
-                out.append(socket.inet_ntoa(rr.ip))
-            elif rr.type == dpkt.dns.DNS_AAAA:
-                out.append(socket.inet_ntop(socket.AF_INET6, rr.ip6))
-        except Exception:
-            continue
-    return out, True
+        pos = _HDR_LEN
+        for _ in range(qd):
+            pos = _apres_nom(buf, pos) + 4
+        for _ in range(an):
+            rtype, _ttl, donnees, pos = _enregistrement(buf, pos)
+            if rtype == 1 and len(donnees) == 4:
+                adresses.append(socket.inet_ntoa(donnees))
+            elif rtype == 28 and len(donnees) == 16:
+                adresses.append(socket.inet_ntop(socket.AF_INET6, donnees))
+        lisible = pos <= len(buf)
+        for _ in range(suite):
+            rtype, ttl, _donnees, pos = _enregistrement(buf, pos)
+            if rtype == 41:
+                haut = ttl >> 24
+    except (IndexError, struct.error):
+        pass
+    return (adresses if lisible else []), lisible, haut
 
 
 def _question_partielle(buf: bytes) -> Optional[str]:
@@ -234,16 +264,17 @@ def parse_dns_datagram(ts: float, src: str, dst: str, sport: int, dport: int,
     coupe - information qu'on ne peut pas retrouver plus tard."""
     if len(payload) < _HDR_LEN:
         return None
-    txid, flags, qd, an, _ns, _ar = _HDR.unpack_from(payload, 0)
+    txid, flags, qd, an, ns, ar = _HDR.unpack_from(payload, 0)
     coupe = declared_len is not None and declared_len >= 0 and len(payload) < declared_len
     qname, qtype = _read_question(payload) if qd else (None, None)
-    answers, lisible = ([], False) if coupe else _read_answers(payload)
+    answers, lisible, haut = (([], False, 0) if coupe
+                              else _read_records(payload, qd, an, ns + ar))
     return DnsMsg(
         ts=ts, src=src, dst=dst, sport=sport, dport=dport,
         txid=txid,
         is_response=bool(flags & 0x8000),
         opcode=(flags >> 11) & 0x0F,
-        rcode=flags & 0x000F,
+        rcode=haut << 4 | flags & 0x000F,
         dns_truncated=bool(flags & 0x0200),
         qdcount=qd, ancount=an,
         qname=qname, qtype=qtype,
@@ -255,6 +286,14 @@ def parse_dns_datagram(ts: float, src: str, dst: str, sport: int, dport: int,
         answers=answers, answers_readable=lisible,
         capture_truncated=coupe,
     )
+
+
+def sequences_relatives(seqs: Iterable[int]) -> list[int]:
+    """Des numeros de sequence comptes depuis le premier. Ils tiennent sur 32
+    bits et repassent par zero : tries tels quels, les segments d'un flux qui
+    franchit ce retour se rangent a l'envers, et la question disparait."""
+    seqs = list(seqs)
+    return [(s - seqs[0] + 2 ** 31) % 2 ** 32 - 2 ** 31 for s in seqs]
 
 
 def reassemble_stream(segments: Iterable[tuple[int, bytes]]) -> tuple[bytes, bool]:
@@ -703,10 +742,13 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
                 capture_end is not None
                 and capture_end - res.t_last_attempt <= CAPTURE_TAIL_S)
         if res.response is not None and res.response.dns_truncated:
-            # Le repli doit suivre la reponse tronquee, pas la preceder.
+            # Le repli suit la reponse tronquee, et de pres : une connexion
+            # ouverte dix minutes plus tard porte une autre question, et
+            # effacait le verdict.
+            limite = res.response.ts + NEW_RESOLUTION_GAP_S
             candidats = [t for t in tcp53
-                         if t[0] >= res.response.ts - 1.0 and t[1] == res.client
-                         and t[2] in res.resolvers]
+                         if res.response.ts - 1.0 <= t[0] <= limite
+                         and t[1] == res.client and t[2] in res.resolvers]
             res.tcp_retry_seen = bool(candidats)
             # Une connexion TCP etablie prouve que le repli a pu commencer ;
             # une REPONSE DNS lue sur ce TCP prouve qu'il a abouti. La seconde
@@ -727,6 +769,7 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
                 and autre.client == res.client
                 and autre.response.src in res.resolvers
                 and autre.response.ts >= res.response.ts
+                and autre.t_first <= limite
                 for autre in resolutions if autre is not res)
             res.tcp_retry_ok = reponse_tcp or any(
                 len(t) > 3 and t[3] for t in candidats)
@@ -880,8 +923,10 @@ def link_flows(resolutions: Iterable[DnsResolution],
     l'avait en cache ». Sans lui, le rapport attribuait a un hote le delai
     subi par un autre."""
     par_adresse = resolved_addresses(resolutions)
-    detail = {(r.response.ts, r.qname, r.client): r for r in resolutions
-              if r.response is not None}
+    # L'adresse fait partie de la cle : les reponses A et AAAA d'un meme nom
+    # peuvent arriver a la meme microseconde, et chacune a sa duree.
+    detail = {(r.response.ts, r.qname, r.client, adresse): r for r in resolutions
+              if r.response is not None for adresse in r.response.answers}
     out: dict[int, FlowDnsLink] = {}
     for entree in flows:
         index, serveur, t_first = entree[0], entree[1], entree[2]
@@ -894,7 +939,7 @@ def link_flows(resolutions: Iterable[DnsResolution],
         # La plus RECENTE anterieure au flux : si le nom a ete resolu deux
         # fois, c'est la derniere reponse qui a fourni l'adresse utilisee.
         ts, nom, cli = max(candidats, key=lambda c: c[0])
-        res = detail.get((ts, nom, cli))
+        res = detail.get((ts, nom, cli, serveur))
         lat = None
         if res is not None and res.attempts:
             lat = (res.response.ts - res.t_first) * 1000.0

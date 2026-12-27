@@ -549,7 +549,6 @@ def test_en_tete_hop_by_hop_n_est_pas_une_coupe(tmp_path, capsys):
 
 @pytest.mark.parametrize("lang", ["fr", "en"])
 def test_avertissement_tcp_juste_apres_les_orphelins(tmp_path, capsys, lang, monkeypatch):
-    from rich.console import Console
     from netverdict.i18n import t
 
     n1, n2 = _nom(12), _nom(6)
@@ -562,7 +561,7 @@ def test_avertissement_tcp_juste_apres_les_orphelins(tmp_path, capsys, lang, mon
     _, bilan = _json(capsys, chemin)
     assert (bilan["stats"]["dns_orphelins"], bilan["stats"]["dns_tcp_cut"]) == (1, 2)
 
-    monkeypatch.setattr("netverdict.report.Console", lambda: Console(width=512, color_system=None))
+    monkeypatch.setenv("COLUMNS", "512")
     main(["analyze", str(chemin), "--lang", lang])
     lignes = capsys.readouterr().out.splitlines()
     orphelins = t("report.warn_dns_orphelins", lang, n=1)

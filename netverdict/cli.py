@@ -54,7 +54,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     from .report import capture_clock_mismatch, render_console, to_json
     from .dns import (MDNS_PORT, build_resolutions, compute_dns_signals,
                       link_flows, messages_tcp_non_lus, parse_dns_over_tcp,
-                      reassemble_stream)
+                      reassemble_stream, sequences_relatives)
     from .udp import build_udp_conversations, compute_udp_signals
     from .hostsnap import HostSnapshot
 
@@ -97,31 +97,30 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     for fl in flows:
         if fl.sport != 53:
             continue
-        # L'estimation de charge tiree du record est reservee a l'alerte.
-        # La lecture DNS ci-dessous continue a utiliser la charge capturee.
-        if any(messages_tcp_non_lus(
-                [(op.pkt.seq,
-                  op.pkt.payload_len if op.pkt.payload_len_trame is None
-                  else op.pkt.payload_len_trame,
-                  op.pkt.payload)
-                 for op in fl.pkts if op.from_client is du_client],
-                MAX_TCP_PAYLOAD_KEPT) for du_client in (True, False)):
-            dns_tcp_coupees += 1
+        coupee = False
         for du_client in (True, False):
-            segments = [op.pkt for op in fl.pkts
-                        if op.from_client is du_client and op.pkt.payload]
+            paquets = [op.pkt for op in fl.pkts if op.from_client is du_client]
+            sens = list(zip(sequences_relatives(p.seq for p in paquets), paquets))
+            # L'estimation de charge tiree du record est reservee a l'alerte.
+            # La lecture DNS ci-dessous continue a utiliser la charge capturee.
+            coupee |= messages_tcp_non_lus(
+                [(seq, p.payload_len if p.payload_len_trame is None
+                  else p.payload_len_trame, p.payload) for seq, p in sens],
+                MAX_TCP_PAYLOAD_KEPT)
+            segments = [(seq, p) for seq, p in sens if p.payload]
             if not segments:
                 continue
-            premier = segments[0]
-            flux, complet = reassemble_stream((p.seq, p.payload) for p in segments)
+            seq_premier, premier = segments[0]
+            flux, complet = reassemble_stream((seq, p.payload) for seq, p in segments)
             # Le flux reassemble commence a la sequence minimale, meme si elle arrive plus tard.
-            tcp_ts_inherited = premier.seq != min(p.seq for p in segments)
+            tcp_ts_inherited = seq_premier != min(seq for seq, _ in segments)
             src, dst = ((fl.client, fl.server) if du_client
                         else (fl.server, fl.client))
             sp, dp = ((fl.cport, fl.sport) if du_client
                       else (fl.sport, fl.cport))
             msgs.extend(parse_dns_over_tcp(premier.ts, src, dst, sp, dp, flux, complet,
                                            tcp_ts_inherited=tcp_ts_inherited))
+        dns_tcp_coupees += coupee
     # `orphelines` recueille les messages DNS lus mais rattachables a aucune
     # resolution. Les ignorer en silence faisait affirmer « le serveur ne
     # repond pas » alors que sa reponse etait dans la capture.
