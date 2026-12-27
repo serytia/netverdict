@@ -214,18 +214,24 @@ def estimer_horloges(idx_a: dict[tuple, list[float]],
     return (offset, latence_ms)
 
 
-def _horloges_du_port(par_a: list[dict], idx_a: dict, idx_b: dict,
+def _horloges_du_port(par_a: list[dict], par_b: list[dict], idx_a: dict, idx_b: dict,
                       ) -> tuple[Optional[float], Optional[float]]:
     """estimer_horloges() sur la derniere connexion du port qui le permet.
 
     Une seule, car les horloges derivent, ou sont remises a l'heure : l'aller
     pris dans une connexion et le retour dans la suivante comptaient cet ecart
-    comme de la latence."""
+    comme de la latence. La capture qui manque un SYN voit deux connexions en
+    une : on s'en tient d'abord a ce que l'autre range dans une seule."""
+    en_b = {cle: n for n, connexion in enumerate(par_b) for cle in connexion}
     for connexion in reversed(par_a):
-        estimation = estimer_horloges(
-            {cle: idx_a[cle] for cle in connexion if cle in idx_a}, idx_b)
-        if estimation[0] is not None:
-            return estimation
+        segments = {cle: idx_a[cle] for cle in connexion if cle in idx_a}
+        separes: dict[int, dict] = defaultdict(dict)
+        for cle, ts in segments.items():
+            separes[en_b.get(cle, -1)][cle] = ts
+        for essai in (*(separes[n] for n in sorted(separes, reverse=True)), segments):
+            estimation = estimer_horloges(essai, idx_b)
+            if estimation[0] is not None:
+                return estimation
     return (None, None)
 
 
@@ -265,7 +271,7 @@ def comparer_captures(cap_a: Capture, cap_b: Capture, lang: str = DEFAULT_LANG,
         par_a, par_b = ([_index_segments(f) for f in flux[cle]]
                         for flux in (flux_a, flux_b))
         idx_a, idx_b = _segments_aux_deux_points(par_a, par_b)
-        offset, latence = _horloges_du_port(par_a, idx_a, idx_b)
+        offset, latence = _horloges_du_port(par_a, par_b, idx_a, idx_b)
 
         comp = ComparaisonFlux(cle=cle, offset_horloge_s=offset,
                                latence_reseau_ms=latence)

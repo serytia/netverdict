@@ -211,6 +211,17 @@ def test_l_horloge_se_lit_sur_une_seule_connexion(tmp_path):
     assert flux.offset_horloge_s == pytest.approx(0.5, abs=0.001)
 
 
+@pytest.mark.parametrize("manque", ["amont", "aval", None])
+def test_une_capture_qui_manque_un_syn_ne_melange_pas_deux_horloges(tmp_path, manque):
+    """Sans ce SYN elle voit une connexion la ou l'autre capture en voit deux."""
+    a, b = tmp_path / "a.pcap", tmp_path / "b.pcap"
+    write_pcap(a, AVANT + APRES[manque == "amont":])
+    write_pcap(b, _decaler(AVANT, 0, 0.0002) + _decaler(APRES, 0.5, 0.0002)[manque == "aval":])
+    (flux,), _ = comparer(a, b)
+    assert flux.latence_reseau_ms == pytest.approx(0.2, abs=0.01)
+    assert flux.offset_horloge_s == pytest.approx(0.5, abs=0.001)
+
+
 def test_deux_captures_sans_une_connexion_commune_ne_concluent_pas(tmp_path):
     assert _verdict(tmp_path, AVANT, _decaler(APRES, 0, 0.0002)) == ("AMBIGU", [])
 
