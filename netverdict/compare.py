@@ -38,7 +38,7 @@ import dpkt
 
 from .flows import build_flows
 from .i18n import DEFAULT_LANG, t
-from .pcap import read_capture
+from .pcap import Capture, read_capture
 
 # Un segment est identifie par ce qui survit au transport de bout en bout :
 # le numero de sequence, la taille utile et les drapeaux de controle. Ni
@@ -183,13 +183,18 @@ def estimer_horloges(idx_a: dict[tuple, list[float]],
 
 def comparer(chemin_a: str | Path, chemin_b: str | Path,
              lang: str = DEFAULT_LANG) -> tuple[list[ComparaisonFlux], dict]:
+    """comparer_captures(), a partir des deux fichiers."""
+    return comparer_captures(read_capture(chemin_a, lang),
+                             read_capture(chemin_b, lang), lang)
+
+
+def comparer_captures(cap_a: Capture, cap_b: Capture, lang: str = DEFAULT_LANG,
+                      ) -> tuple[list[ComparaisonFlux], dict]:
     """Compare deux captures du meme trafic. A = point AMONT (cote client).
 
     Retourne (comparaisons, diagnostic) ou diagnostic porte ce qui concerne
     les fichiers eux-memes (flux communs, suspicion de NAT...).
     """
-    cap_a = read_capture(chemin_a, lang)
-    cap_b = read_capture(chemin_b, lang)
     flux_a = {CleFlux(f.client, f.cport, f.server, f.sport): f
               for f in build_flows(cap_a)}
     flux_b = {CleFlux(f.client, f.cport, f.server, f.sport): f

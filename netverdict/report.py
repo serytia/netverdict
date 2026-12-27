@@ -27,6 +27,23 @@ from .rules.engine import DnsVerdict, FlowVerdict, UdpVerdict
 from .hostsnap import HostSnapshot
 from .timeline import CHANGE_CATEGORIES, Timeline
 
+
+class Ecran(Console):
+    """La console de rich, moins deux surprises."""
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        # COLUMNS=0 (tache planifiee, pseudo-terminal sans taille) se lisait
+        # « zero colonne » : un rapport VIDE, rendu avec le code du verdict.
+        if self.width < 1:
+            self.width = 80 - self.legacy_windows
+
+    def on_broken_pipe(self) -> None:
+        # rich arreterait ici le programme avec le code 1, celui d'un verdict.
+        # cli.main() attend cette erreur et sait quoi en faire.
+        raise
+
+
 VERDICT_STYLE = {
     "RESEAU": "bold red",
     "APP": "bold yellow",
@@ -335,7 +352,7 @@ def render_console(cap: Capture, verdicts: list[FlowVerdict],
                    dns_orphelines: int = 0,
                    dns_tcp_coupees: int = 0, *,
                    clock_mismatch: Optional[bool] = None) -> None:
-    con = console or Console()
+    con = console or Ecran()
     st = cap.stats
     suspects = _suspects_by_identity(verdicts, dns_verdicts, udp_verdicts, timeline)
     process_par_flux = attributions(verdicts, timeline)

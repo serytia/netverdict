@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import os
 import platform
 import subprocess
 import sys
@@ -12,8 +14,39 @@ from . import __version__
 from .i18n import LANGS, resolve_lang, t
 
 
+def _lire_capture(chemin: str, lang: str, *, nomme: bool = False):
+    """La capture, ou None quand elle ne se lit pas : la raison est alors dite
+    sur la sortie d'erreur, et la commande rend 2. Un seul chemin pour analyze
+    et compare : le second n'avait pas les deux derniers filets, et une capture
+    coupee y sortait en trace avec le code 1, celui d'un verdict.
+
+    `nomme` : dire de quel fichier on parle quand la commande en lit deux."""
+    from .pcap import read_capture
+    try:
+        return read_capture(chemin, lang)
+    except FileNotFoundError:
+        message = t("err.file_not_found", lang, path=chemin)
+    except ValueError as e:
+        message = f"{chemin}: {e}" if nomme else f"{e}"
+    except OSError as e:
+        # Repertoire passe a la place d'un fichier, droits insuffisants,
+        # peripherique disparu... Sans cette branche : traceback nu et code
+        # retour 1, c'est-a-dire le code de « des verdicts ont ete trouves ».
+        message = t("err.capture_unreadable", lang, path=chemin, e=e)
+    except Exception as e:
+        # Filet volontairement large, et uniquement ICI : une capture peut
+        # etre coupee en plein bloc (transfert interrompu, disque plein), et
+        # dpkt leve alors NeedData depuis les entrailles du lecteur. Le
+        # contrat publie est « 2 = erreur » : un pcap illisible ne doit jamais
+        # ressortir avec le code d'un verdict (revue du 16/08/2026).
+        message = t("err.capture_corrupt", lang, path=chemin,
+                    e=type(e).__name__)
+    print(message, file=sys.stderr)
+    return None
+
+
 def cmd_analyze(args: argparse.Namespace) -> int:
-    from .pcap import MAX_TCP_PAYLOAD_KEPT, read_capture
+    from .pcap import MAX_TCP_PAYLOAD_KEPT
     from .flows import build_flows
     from .signals import compute_signals
     from .rules.engine import (load_rules, load_dns_rules, load_udp_rules,
@@ -37,34 +70,12 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         print(t("err.rules", lang, e=e), file=sys.stderr)
         return 2
 
-    try:
-        cap = read_capture(args.capture, lang)
-    except FileNotFoundError:
-        print(t("err.file_not_found", lang, path=args.capture), file=sys.stderr)
-        return 2
-    except ValueError as e:
-        print(f"{e}", file=sys.stderr)
-        return 2
-    except OSError as e:
-        # Repertoire passe a la place d'un fichier, droits insuffisants,
-        # peripherique disparu... Sans cette branche : traceback nu et code
-        # retour 1, c'est-a-dire le code de « des verdicts ont ete trouves ».
-        print(t("err.capture_unreadable", lang, path=args.capture, e=e),
-              file=sys.stderr)
-        return 2
-    except Exception as e:
-        # Filet volontairement large, et uniquement ICI : une capture peut
-        # etre coupee en plein bloc (transfert interrompu, disque plein), et
-        # dpkt leve alors NeedData depuis les entrailles du lecteur. Le
-        # contrat publie est « 2 = erreur » : un pcap illisible ne doit jamais
-        # ressortir avec le code d'un verdict (revue du 16/08/2026).
-        print(t("err.capture_corrupt", lang, path=args.capture,
-                e=type(e).__name__), file=sys.stderr)
+    cap = _lire_capture(args.capture, lang)
+    if cap is None:
         return 2
 
     flows = build_flows(cap)
     signals = [compute_signals(fl, cap.t_fin_fiable) for fl in flows]
-    verdicts = evaluate(signals, rules, lang)
 
     # Etage DNS. Les flux TCP vers le port 53 sont passes au constructeur de
     # resolutions : ils repondent a la question « le client a-t-il rejoue sa
@@ -121,9 +132,6 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     # l'aberration sans que l'etage DNS en tienne compte (backlog 0.8.1).
     resolutions = build_resolutions(msgs, cap.t_fin_fiable, tcp53,
                                     orphelines=dns_orphelines)
-    dns_verdicts = evaluate_dns(
-        [compute_dns_signals(r, cap.t_fin_fiable) for r in resolutions],
-        dns_rules, lang, last_attempts=(r.t_last_attempt for r in resolutions))
     dns_links = link_flows(
         resolutions,
         [(i, s.server, s.t_first, s.client) for i, s in enumerate(signals)])
@@ -155,12 +163,24 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                        for a in r.attempts
                        for srv in r.resolvers
                        for port in (53, MDNS_PORT)}
-    udp_verdicts = evaluate_udp(
-        [compute_udp_signals(
-            c, dns_handled=(c.client, c.server, c.sport, c.cport)
-                          in couvert_par_dns)
-         for c in conversations],
-        udp_rules, lang)
+    # Les trois etages ensemble, sous le meme filet : une regle est eprouvee au
+    # chargement, mais si elle casse malgre tout ici, c'est une erreur (2) et
+    # non une trace avec le code d'un verdict.
+    try:
+        verdicts = evaluate(signals, rules, lang)
+        dns_verdicts = evaluate_dns(
+            [compute_dns_signals(r, cap.t_fin_fiable) for r in resolutions],
+            dns_rules, lang,
+            last_attempts=(r.t_last_attempt for r in resolutions))
+        udp_verdicts = evaluate_udp(
+            [compute_udp_signals(
+                c, dns_handled=(c.client, c.server, c.sport, c.cport)
+                              in couvert_par_dns)
+             for c in conversations],
+            udp_rules, lang)
+    except RuleError as e:
+        print(t("err.rules", lang, e=e), file=sys.stderr)
+        return 2
 
     snapshot = None
     if args.snapshot:
@@ -318,8 +338,11 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             # UDP et orphelins compris : sans eux, la synthese narrative
             # expliquerait une capture dont elle ignore une partie - et elle
             # le ferait avec aplomb.
-            print(explain(rapport_json, lang))
-            print()
+            #
+            # Avec --json, elle part sur la sortie d'erreur : a la suite du
+            # JSON, elle le rendait illisible pour le script qui l'attend.
+            print(explain(rapport_json, lang) + "\n",
+                  file=sys.stderr if args.json else sys.stdout)
         except ExplainUnavailable as e:
             print(t("explain.unavailable", lang, e=e), file=sys.stderr)
 
@@ -383,7 +406,9 @@ def cmd_capture(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 2
     try:
-        return subprocess.call(cmd)
+        # 0 ou 2, rien d'autre : 1 est le code d'un verdict, et bash comme
+        # powershell le rendent a la moindre erreur du script.
+        return 0 if subprocess.call(cmd) == 0 else 2
     except FileNotFoundError:
         # bash absent (Alpine/busybox, image distroless) ou powershell hors
         # du PATH : un traceback nu n'aide personne.
@@ -393,26 +418,25 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
 def cmd_compare(args: argparse.Namespace) -> int:
     """Compare deux captures du meme trafic prises en deux points."""
-    from rich.console import Console
     from rich.text import Text
 
-    from .compare import comparer
+    from .compare import comparer_captures
+    from .report import Ecran
 
     lang = resolve_lang(args.lang)
 
-    try:
-        resultats, diag = comparer(args.amont, args.aval, lang)
-    except FileNotFoundError as e:
-        print(t("err.file_not_found", lang, path=e.filename), file=sys.stderr)
-        return 2
-    except ValueError as e:
-        print(f"{e}", file=sys.stderr)
-        return 2
+    captures = []
+    for chemin in (args.amont, args.aval):
+        cap = _lire_capture(chemin, lang, nomme=True)
+        if cap is None:
+            return 2
+        captures.append(cap)
+    resultats, diag = comparer_captures(*captures, lang)
 
     # En mode --json, RIEN d'autre ne doit sortir sur stdout : une seule
     # ligne de contexte suffit a rendre la sortie non parsable par le script
     # appelant. Les avertissements partent alors sur stderr.
-    con = Console(file=sys.stderr if args.json else None)
+    con = Ecran(file=sys.stderr if args.json else None)
     con.print()
     con.print(Text(t("compare.diag", lang, a=diag["flux_a"], b=diag["flux_b"],
                      communs=diag["flux_communs"]), style="dim"))
@@ -496,6 +520,30 @@ def cmd_rules(args: argparse.Namespace) -> int:
     return 0
 
 
+def _au_moins(minimum: int, lang: str):
+    """Un entier avec un plancher, pour argparse, qui sort alors en 2.
+    `--duration -5` capturait zero seconde et annoncait un bundle pret."""
+    def entier(texte: str) -> int:
+        n = int(texte)
+        if n < minimum:
+            raise argparse.ArgumentTypeError(
+                t("err.too_small", lang, n=n, minimum=minimum))
+        return n
+    entier.__name__ = "int"        # le nom qu'argparse cite pour « abc »
+    return entier
+
+
+def _abandonne_la_sortie() -> None:
+    """L'interpreteur vide ses sorties en se fermant : sur une sortie coupee ou
+    pleine, il y laisserait une trace et le code 120."""
+    try:
+        nulle_part = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nulle_part, sys.stdout.fileno())
+        os.close(nulle_part)
+    except (OSError, ValueError, AttributeError):
+        pass                       # sortie remplacee par un test, ou fermee
+
+
 def main(argv: list[str] | None = None) -> int:
     # Sortie en UTF-8, quelle que soit la console. Sans ca, sous Windows, un
     # stdout redirige encode en cp1252 : une donnee LINUX parfaitement banale
@@ -546,14 +594,16 @@ def main(argv: list[str] | None = None) -> int:
     pa.add_argument("--rules", action="append", default=[],
                     help=t("help.rules", hlang))
     pa.add_argument("--json", action="store_true", help=t("help.json", hlang))
-    pa.add_argument("--top", type=int, default=10, help=t("help.top", hlang))
+    pa.add_argument("--top", type=_au_moins(0, hlang), default=10,
+                    help=t("help.top", hlang))
     pa.add_argument("--explain", action="store_true",
                     help=t("help.explain", hlang))
     add_lang(pa)
     pa.set_defaults(func=cmd_analyze)
 
     pc = sub.add_parser("capture", help=t("help.capture", hlang))
-    pc.add_argument("--duration", type=int, help=t("help.duration", hlang))
+    pc.add_argument("--duration", type=_au_moins(1, hlang),
+                    help=t("help.duration", hlang))
     pc.add_argument("--out", help=t("help.out", hlang))
     add_lang(pc)
     pc.set_defaults(func=cmd_capture)
@@ -563,7 +613,7 @@ def main(argv: list[str] | None = None) -> int:
     pcmp.add_argument("aval", help=t("help.aval", hlang))
     pcmp.add_argument("--json", action="store_true",
                       help=t("help.compare_json", hlang))
-    pcmp.add_argument("--top", type=int, default=10,
+    pcmp.add_argument("--top", type=_au_moins(0, hlang), default=10,
                       help=t("help.compare_top", hlang))
     add_lang(pcmp)
     pcmp.set_defaults(func=cmd_compare)
@@ -575,7 +625,25 @@ def main(argv: list[str] | None = None) -> int:
     pr.set_defaults(func=cmd_rules)
 
     args = p.parse_args(argv)
-    return args.func(args)
+    try:
+        code = args.func(args)
+        # ICI, et pas a la fermeture de l'interpreteur, ou plus personne ne
+        # peut choisir le code retour.
+        if sys.stdout is not None:
+            sys.stdout.flush()
+        return code
+    except OSError as e:
+        # Les fichiers lus ont deja leurs filets : ce qui arrive ici est la
+        # sortie qui ne s'ecrit plus. Elle rendait une trace, avec le code 1
+        # d'un verdict ou le 120 de l'interpreteur.
+        _abandonne_la_sortie()
+        # Lecteur parti (`| head`) : il a ce qu'il voulait, rien a dire.
+        # Windows le signale par EINVAL.
+        if not (isinstance(e, BrokenPipeError)
+                or (os.name == "nt" and e.errno == errno.EINVAL)):
+            print(t("err.stopped", resolve_lang(args.lang), e=e),
+                  file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

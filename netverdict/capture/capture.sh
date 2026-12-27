@@ -57,6 +57,7 @@ command -v tcpdump >/dev/null || { echo "tcpdump absent (apt install tcpdump)" >
 # affichait alors un etat hote credible SANS jamais pouvoir attribuer un
 # process : capacite silencieusement inerte (audit du 26/07).
 command -v ss >/dev/null || { echo "ss absent (apt install iproute2) : sans lui le snapshot n'aurait aucune connexion" >&2; exit 2; }
+command -v python3 >/dev/null || { echo "python3 absent (apt install python3) : c'est lui qui ecrit le snapshot" >&2; exit 2; }
 
 OUTDIR="${OUTDIR:-./netverdict-capture-$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$OUTDIR"
@@ -94,7 +95,9 @@ tcpdump -i any -s "$SNAPLEN" -w "$PCAP" $FILTER &
 TCPDUMP_PID=$!
 # Sans ce trap, une sortie anticipee (erreur du snapshot, Ctrl-C) laissait
 # tcpdump orphelin en train d'ecrire indefiniment dans le fichier.
-trap 'kill "$TCPDUMP_PID" 2>/dev/null' EXIT INT TERM
+# Le `|| true` compte : a la fin d'une capture reussie il n'y a plus rien a
+# arreter, et sous `set -e` ce kill sans cible faisait sortir le script en 1.
+trap 'kill "$TCPDUMP_PID" 2>/dev/null || true' EXIT INT TERM
 
 sleep "$(( DURATION / 2 > 0 ? DURATION / 2 : 1 ))"
 echo "Snapshot etat hote..."
@@ -147,7 +150,13 @@ rm -f "$OUTDIR/.ss.txt"
 
 sleep "$(( DURATION - DURATION / 2 ))"
 kill "$TCPDUMP_PID" 2>/dev/null || true
-wait "$TCPDUMP_PID" 2>/dev/null || true
+# Arrete par kill, tcpdump rend 0. Tout autre code est un echec (interface,
+# filtre, disque plein) : le pcap manque, ou il est coupe. Le script annoncait
+# quand meme « Bundle pret ».
+if ! wait "$TCPDUMP_PID" 2>/dev/null; then
+  echo "tcpdump a echoue : pas de capture utilisable dans $OUTDIR" >&2
+  exit 2
+fi
 
 echo ""
 echo "Bundle pret :"

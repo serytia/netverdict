@@ -66,8 +66,8 @@ def explain(report_json: str, lang: str = DEFAULT_LANG) -> str:
     except ImportError:
         raise ExplainUnavailable(t("explain.no_sdk", lang))
 
-    client = anthropic.Anthropic()  # cle via ANTHROPIC_API_KEY ou profil `ant auth login`
     try:
+        client = anthropic.Anthropic()  # cle via ANTHROPIC_API_KEY ou profil `ant auth login`
         # Fallback serveur actif par defaut : un rapport d'analyse reseau est
         # du contenu securite benin, mais les classificateurs peuvent
         # occasionnellement le prendre pour autre chose — le fallback re-sert
@@ -90,6 +90,16 @@ def explain(report_json: str, lang: str = DEFAULT_LANG) -> str:
     except anthropic.APIStatusError as e:
         raise ExplainUnavailable(t("explain.api_error", lang,
                                    code=e.status_code, message=e.message))
+    except anthropic.AnthropicError as e:
+        # Profil expire, reponse illisible... : le rapport est deja rendu, une
+        # synthese en moins ne doit pas finir en trace.
+        raise ExplainUnavailable(str(e))
+    except TypeError as e:
+        # Sans aucun identifiant, le SDK ne leve pas une de ses erreurs mais
+        # un TypeError, au moment d'envoyer la requete.
+        if "authentication" not in str(e):
+            raise
+        raise ExplainUnavailable(t("explain.no_credentials", lang))
 
     if response.stop_reason == "refusal":
         raise ExplainUnavailable(t("explain.refusal", lang))

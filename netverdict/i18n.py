@@ -588,6 +588,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "fr": "Fichier introuvable : {path}",
         "en": "File not found: {path}",
     },
+    "err.too_small": {
+        "fr": "{n} est trop petit (minimum {minimum})",
+        "en": "{n} is too small (minimum {minimum})",
+    },
+    "err.stopped": {
+        "fr": "Arret : {e}",
+        "en": "Stopped: {e}",
+    },
     "err.syslog_tz_needs_syslog": {
         "fr": "--syslog-tz n'a d'effet qu'avec --syslog (aucun fichier syslog "
               "fourni)",
