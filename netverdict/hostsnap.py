@@ -170,6 +170,9 @@ class HostSnapshot:
         bouts ; l'ecoute qui a pu l'accepter ; une autre connexion du meme
         port, quand le flux etait deja fini a l'instant du snapshot ; un port
         seulement reserve. Cote serveur d'abord, le cas le plus courant.
+
+        Les deux derniers ne valent que pour le port d'un service. Celui d'un
+        client est ephemere : son flux fini, il passe a un autre programme.
         """
         bouts = ((_norm_ip(sig.server), sig.sport), (_norm_ip(sig.client), sig.cport))
         trouves: dict[tuple, set[tuple[str, int]]] = {}
@@ -178,10 +181,11 @@ class HostSnapshot:
             # face et pas celle-ci, son ecoute wildcard sert un autre service.
             ailleurs = en_face[0] in self._adresses and ip not in self._adresses
             ici = (ip,) if ailleurs else (ip, *self._PARTOUT[":" in ip])
+            ephemere = cote == 1 and sig.direction_confident
             for s in self._par_port.get(port, []):
-                if s.ip in ici:
-                    lien = (0 if s.distant == en_face else 2 if s.distant[1]
-                            else 3 if s.reservee else 1)
+                lien = (0 if s.distant == en_face else 2 if s.distant[1]
+                        else 3 if s.reservee else 1)
+                if s.ip in ici and not (ephemere and lien > 1):
                     trouves.setdefault((lien, cote, ici.index(s.ip)), set()).add((s.process, s.pid))
         if not trouves:
             return None, None

@@ -22,9 +22,10 @@ def _socket(ici, la_bas=("0.0.0.0", 0), process="nginx", pid=100):
             "remote_port": la_bas[1], "process": process, "pid": pid}
 
 
-def _qui(*sockets, client=CLIENT, serveur=SERVEUR):
+def _qui(*sockets, client=CLIENT, serveur=SERVEUR, sens_connu=True):
     """Ce que le snapshot repond, quel que soit l'ordre de ses lignes."""
-    sig = FlowSignals(client=client[0], cport=client[1], server=serveur[0], sport=serveur[1])
+    sig = FlowSignals(client=client[0], cport=client[1], server=serveur[0], sport=serveur[1],
+                      direction_confident=sens_connu)
     reponses = set()
     for ordre in itertools.permutations(sockets):
         ctx = HostSnapshot({"connections": list(ordre)}).context_for(sig)
@@ -77,6 +78,15 @@ def test_un_port_seulement_reserve_ne_parle_qu_en_dernier():
     assert _qui(reserve, _socket(SERVEUR, ("10.0.0.31", 50031), "web", 44)) == ("web", 44)
     assert _qui(reserve, _socket(("0.0.0.0", 443), process="web", pid=44)) == ("web", 44)
     assert _qui(reserve) == ("reserve", 88)
+
+
+def test_le_port_d_un_client_ne_dit_plus_rien_apres_sa_connexion():
+    """Ephemere, il est passe a un autre programme. Mais quand la capture n'a
+    pas vu qui appelait qui, ce « client » est peut-etre le service."""
+    reprise = _socket(CLIENT, ("10.0.0.6", 443), "curl", 42)
+    reserve = _socket(("0.0.0.0", CLIENT[1]), process="curl", pid=42) | {"state": "Bound"}
+    assert _qui(reprise) == _qui(reserve) == _qui(reprise, reserve) == (None, None)
+    assert _qui(reprise, reserve, sens_connu=False) == ("curl", 42)
 
 
 def test_l_ecoute_du_client_ne_prend_pas_le_flux_du_serveur():
