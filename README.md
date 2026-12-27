@@ -133,9 +133,9 @@ Here is a two-line `changes.jsonl` export.
 ```
 
 The timeline window starts 15 minutes before the first packet of the capture
-and ends at the last one, whatever their protocol. A last packet that is not
-TCP and comes more than an hour after all the others does not count: its date
-is usually wrong. With no TCP packets, all imported times are kept.
+and ends at the last one, whatever their protocol. A last packet that does not
+read as TCP and comes more than an hour after all the others does not count:
+its date is usually wrong. With no TCP packets, all imported times are kept.
 For each imported event and suspect, `source` names the producer and
 `source_file` identifies the input file in the read counts, for example
 `changes:changes.jsonl`. When names collide, the next file gets `#2`, then `#3`.
@@ -339,9 +339,9 @@ the tool you imagine; real execution describes the one that exists.
   answer are then matched by their transaction ID, and the verdict shows
   the beginning of the name followed by `...`; when the cut only takes the
   type, it shows as `?`. The transaction ID and the response code (RCODE)
-  live in the first 12 bytes of the message; an extended code (BADVERS,
-  BADCOOKIE) has its other half at the end, and without it BADVERS reads as
-  NOERROR. What the cut mostly skews is
+  live in the first 12 bytes of the message; the other half of an extended
+  code (BADVERS, BADCOOKIE) is in the OPT record, which is not read in a cut
+  answer: BADVERS then reads as NOERROR. What the cut mostly skews is
   how queries are grouped into resolutions and how answers are matched to
   them: without the whole name or without the type, two different queries
   can read as a single retried one, a retry as two queries, and an answer

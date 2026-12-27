@@ -103,10 +103,10 @@ Voici un export `changements.jsonl` de deux lignes.
 ```
 
 La fenetre commence 15 minutes avant le premier paquet de la capture et se
-termine au dernier, quel que soit leur protocole. Un dernier paquet qui n'est
-pas TCP, seul a plus d'une heure de tous les autres, ne compte pas : c'est en
-general une date fausse. Sans paquet TCP, toutes les dates importees sont
-conservees.
+termine au dernier, quel que soit leur protocole. Un dernier paquet qui ne se
+lit pas comme du TCP, seul a plus d'une heure de tous les autres, ne compte
+pas : c'est en general une date fausse. Sans paquet TCP, toutes les dates
+importees sont conservees.
 Pour chaque evenement ou suspect importe, `source` nomme le producteur et
 `source_file` designe le fichier dans les compteurs, par exemple
 `changes:changements.jsonl`. En cas de collision, les fichiers suivants
@@ -402,8 +402,9 @@ imagine ; l'execution reelle decrit celui qui existe.
   appariees par leur identifiant de transaction, et le verdict affiche le
   debut du nom suivi de `...` ; quand la coupe ne prend que le type, il
   s'affiche `?`. L'identifiant et le code de reponse (RCODE) vivent dans
-  les 12 premiers octets du message ; un code etendu (BADVERS, BADCOOKIE) a
-  son complement a la fin, et sans lui BADVERS se lit NOERROR. Ce que la
+  les 12 premiers octets du message ; le complement d'un code etendu
+  (BADVERS, BADCOOKIE) est dans l'enregistrement OPT, qui n'est pas lu dans
+  une reponse coupee : BADVERS se lit alors NOERROR. Ce que la
   coupe fausse, c'est
   surtout le regroupement des questions en resolutions et le rattachement
   des reponses : sans le nom entier ou sans le type, deux questions
