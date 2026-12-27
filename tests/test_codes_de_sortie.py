@@ -37,11 +37,13 @@ FAUTES = {
     "yaml latin-1": "rules:\n  - {id: r1, title: \xe9t\xe9}\n".encode("latin-1"),
     "date impossible": "rules: 2026-13-45\n",
     "rules n'est pas une liste": "rules: 5\n",
+    "rules vaut faux": "rules: false\n",
     "tiret oublie": "rules:\n  id: r1\n  verdict: APP\n",
     "liste sans rules": "- {id: r1}\n",
     "regle en une phrase": "rules: [abc]\n",
     "id en bloc": _regle(id={"a": 1}),
     "id vide": _regle(id=None),
+    "id en ensemble": "rules:\n  - {id: !!set {a}, verdict: APP, title: t, when: [pkts_total >= 1]}\n",
     "verdict en liste": _regle(verdict=["APP"]),
     "scope en liste": _regle(scope=["flow"]),
     "titre vide": _regle(title=None),
@@ -50,6 +52,7 @@ FAUTES = {
     "priorite vide": _regle(priority=None),
     "preuve sans tiret": _regle(evidence="une phrase"),
     "preuve lue comme un bloc": _regle(evidence=[{"client": "x"}]),
+    "preuves valent faux": _regle(evidence=False),
     "accolade ouverte": _regle(evidence=["{client"]),
     "accolade dans la traduction": _regle(remediation_en="{client"),
     "attribut inconnu": _regle(evidence=["{client.nom}"]),
@@ -58,6 +61,8 @@ FAUTES = {
     "comparaison d'un champ facultatif": _regle(when=["rtt_ms_p50 > haut"]),
     "format d'un champ facultatif": _regle(evidence=["{rtt_ms_p50:d} ms"]),
     "champ facultatif d'une regle dns": _regle(scope="dns", when=["latency_ms > lent"]),
+    "format d'une phrase toute faite": _regle(evidence=["{echanges_context:d}"]),
+    "bloc qui se contient": "rules:\n  - {id: r1, verdict: APP, title: t, when: &a [*a]}\n",
 }
 
 
@@ -97,7 +102,21 @@ def test_ce_qui_etait_accepte_le_reste(tmp_path, capsys, fixtures):
     assert "404" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("vide", ["", "# rien\n", "rules:\n", "rules: []\n"])
+@pytest.mark.parametrize(("ecrit", "rendu"), [
+    ("2026-12-27", "2026-12-27"), ("no", "False"), (".nan", "nan"), ("1.5", 1.5),
+    pytest.param(str(10 ** 400), 10 ** 400, id="401 chiffres")])
+def test_un_id_que_yaml_ne_lit_pas_comme_du_texte(tmp_path, capsys, fixtures, ecrit, rendu):
+    """Sans guillemets, une date cassait --json (trace, code 1), et .nan le
+    rendait illisible."""
+    f = tmp_path / "regles.yaml"
+    f.write_text(f"rules:\n  - {{id: {ecrit}, verdict: APP, title: t, when: [pkts_total >= 1]}}\n")
+    assert main(["analyze", str(fixtures["clean"]), "--rules", str(f), "--json"]) == 1
+    assert json.loads(capsys.readouterr().out)["flows"][0]["matches"][0]["rule"] == rendu
+    assert main(["rules", "--rules", str(f)]) == 0
+    assert str(rendu) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("vide", ["", "# rien\n", "rules:\n", "rules: []\n", "rules: {}\n", 'rules: ""\n'])
 def test_un_fichier_sans_regle_n_est_pas_une_faute(tmp_path, capsys, fixtures, vide):
     f = tmp_path / "regles.yaml"
     f.write_text(vide)
@@ -225,10 +244,12 @@ def _lance(fixtures, *options, **kw):
         stderr=subprocess.PIPE, **kw)
 
 
-@pytest.mark.parametrize("options", [("--json",), ()], ids=["json", "ecran"])
-@pytest.mark.parametrize("nom", ["clean", "slow_app"])
-def test_une_sortie_coupee_ne_laisse_ni_trace_ni_verdict(fixtures, nom, options):
+@pytest.mark.parametrize("options", [("clean", "--json"), ("clean",), ("slow_app", "--json"),
+                                     ("slow_app",), ("slow_app", "--help")],
+                         ids=lambda o: " ".join(o))
+def test_une_sortie_coupee_ne_laisse_ni_trace_ni_verdict(fixtures, options):
     """`netverdict analyze … | head` : le lecteur part avant la fin."""
+    nom, *options = options
     p = _lance(fixtures, "analyze", str(fixtures[nom]), *options, stdout=subprocess.PIPE)
     p.stdout.close()
     err = p.stderr.read()
@@ -245,6 +266,17 @@ def test_un_disque_plein_se_dit(fixtures, options):
         p.stderr.close()
     assert p.wait(60) == 2
     assert err.startswith("Stopped: ") and err.count("\n") == 1
+
+
+@pytest.mark.skipif(not Path("/dev/full").exists(), reason="/dev/full est propre a Linux")
+@pytest.mark.parametrize("options", [("--version",), ("analyze",), ("analyze", "absente"), ("analyze", "clean"),
+                                     ("compare", "clean", "clean", "--json")], ids=" ".join)
+def test_un_disque_plein_jusqu_aux_erreurs_rend_2(fixtures, options):
+    """`> journal 2>&1` : l'erreur elle-meme ne s'ecrit pas."""
+    with open("/dev/full", "wb") as plein:
+        assert subprocess.call([sys.executable, "-m", "netverdict.cli",
+                                *(str(fixtures.get(o, o)) for o in options)],
+                               cwd=RACINE, stdout=plein, stderr=plein, timeout=60) == 2
 
 
 def test_zero_colonne_n_efface_pas_le_rapport(monkeypatch, capsys, fixtures):

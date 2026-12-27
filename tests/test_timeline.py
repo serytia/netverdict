@@ -79,3 +79,12 @@ def test_un_fichier_absent_ne_pilote_pas_le_terminal_non_plus(commande, tmp_path
     out, err = capsys.readouterr()
     assert out == "" and "a.[2Jb" in err and "\x1b" not in err
     assert len(err.splitlines()) == 1
+
+
+def test_un_fichier_en_trop_non_plus(capsys):
+    """`netverdict analyze *.pcap` : le shell donne tous les noms du dossier."""
+    from netverdict.cli import main
+    with pytest.raises(SystemExit) as e:
+        main(["analyze", "a.pcap", "b\x1b[2J.pcap"])
+    err = capsys.readouterr().err
+    assert e.value.code == 2 and "b.[2J.pcap" in err and "\x1b" not in err

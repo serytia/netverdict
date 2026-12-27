@@ -14,11 +14,23 @@ from . import __version__
 from .i18n import LANGS, resolve_lang, t
 
 
-def _erreur(message: str) -> None:
+def _propre(message: str) -> str:
     """Un message d'erreur cite un nom de fichier, parfois choisi par un tiers :
     une sequence de terminal n'y passe pas plus que dans le rapport."""
     from .timeline import clean_changes_text
-    print(clean_changes_text(message), file=sys.stderr)
+    return clean_changes_text(message)
+
+
+def _erreur(message: str) -> None:
+    print(_propre(message), file=sys.stderr)
+
+
+class _Arguments(argparse.ArgumentParser):
+    """argparse recopie tel quel l'argument en trop : un nom de fichier, quand
+    le shell a developpe un `*`."""
+
+    def error(self, message: str):
+        super().error(_propre(message))
 
 
 def _lire_capture(chemin: str, lang: str, *, nomme: bool = False):
@@ -355,7 +367,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             print(explain(rapport_json, lang) + "\n",
                   file=sys.stderr if args.json else sys.stdout)
         except ExplainUnavailable as e:
-            print(t("explain.unavailable", lang, e=e), file=sys.stderr)
+            _erreur(t("explain.unavailable", lang, e=e))
 
     # Code retour utilisable en script : 0 = rien d'anormal, 1 = au moins un
     # verdict non-RAS (meme convention que grep : "trouve" vs "rien trouve").
@@ -544,12 +556,12 @@ def _au_moins(minimum: int, lang: str):
     return entier
 
 
-def _abandonne_la_sortie() -> None:
+def _abandonne(flux) -> None:
     """L'interpreteur vide ses sorties en se fermant : sur une sortie coupee ou
     pleine, il y laisserait une trace et le code 120."""
     try:
         nulle_part = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(nulle_part, sys.stdout.fileno())
+        os.dup2(nulle_part, flux.fileno())
         os.close(nulle_part)
     except (OSError, ValueError, AttributeError):
         pass                       # sortie remplacee par un test, ou fermee
@@ -574,7 +586,7 @@ def main(argv: list[str] | None = None) -> int:
     # AVANT de lire --lang, donc l'option ne peut pas traduire sa propre aide.
     # La variable d'environnement, elle, est lisible tout de suite.
     hlang = resolve_lang()
-    p = argparse.ArgumentParser(
+    p = _Arguments(
         prog="netverdict",
         description=t("help.description", hlang),
     )
@@ -635,25 +647,34 @@ def main(argv: list[str] | None = None) -> int:
     add_lang(pr)
     pr.set_defaults(func=cmd_rules)
 
-    args = p.parse_args(argv)
+    langue = None
     try:
-        code = args.func(args)
-        # ICI, et pas a la fermeture de l'interpreteur, ou plus personne ne
-        # peut choisir le code retour.
-        if sys.stdout is not None:
-            sys.stdout.flush()
-        return code
+        try:
+            args = p.parse_args(argv)
+            langue = args.lang
+            return args.func(args)
+        finally:
+            # ICI, et pas a la fermeture de l'interpreteur, ou plus personne ne
+            # peut choisir le code retour. L'aide et les erreurs d'argparse y
+            # passent aussi : il les ecrit, puis sort.
+            for flux in (sys.stdout, sys.stderr):
+                if flux is not None:
+                    flux.flush()
     except OSError as e:
         # Les fichiers lus ont deja leurs filets : ce qui arrive ici est la
         # sortie qui ne s'ecrit plus. Elle rendait une trace, avec le code 1
         # d'un verdict ou le 120 de l'interpreteur.
-        _abandonne_la_sortie()
-        # Lecteur parti (`| head`) : il a ce qu'il voulait, rien a dire.
-        # Windows le signale par EINVAL.
-        if not (isinstance(e, BrokenPipeError)
-                or (os.name == "nt" and e.errno == errno.EINVAL)):
-            print(t("err.stopped", resolve_lang(args.lang), e=e),
-                  file=sys.stderr)
+        _abandonne(sys.stdout)
+        try:
+            # Lecteur parti (`| head`) : il a ce qu'il voulait, rien a dire.
+            # Windows le signale par EINVAL.
+            if not (isinstance(e, BrokenPipeError)
+                    or (os.name == "nt" and e.errno == errno.EINVAL)):
+                _erreur(t("err.stopped", resolve_lang(langue), e=e))
+            sys.stderr.flush()
+        except (OSError, AttributeError):
+            # `> journal 2>&1` sur un disque plein : nulle part ou le dire.
+            _abandonne(sys.stderr)
         return 2
 
 

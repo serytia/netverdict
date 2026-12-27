@@ -25,6 +25,7 @@ regle fausse en puissance.
 
 from __future__ import annotations
 
+import math
 import string
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -194,6 +195,18 @@ def _interpole(phrase: str, signaux: dict) -> str:
         raise RuleError(f"gabarit fautif: {phrase!r} ({e})")
 
 
+_BLOCS = (dict, list, set)
+
+
+def _identifiant(v: Any) -> Any:
+    """Un nombre fait un id valable, et il reste un nombre dans le JSON. Tout
+    le reste devient du texte : sans guillemets, YAML lit 2026-12-27 comme une
+    date, no comme un booleen, et .nan n'est egal a rien, pas meme a lui."""
+    if v is None or isinstance(v, _BLOCS):
+        raise RuleError(f"id de regle inutilisable: {v!r}")
+    return v if type(v) is int or (type(v) is float and math.isfinite(v)) else str(v)
+
+
 def _texte(d: dict, champ: str, defaut: Optional[str] = None) -> str:
     """Un champ de texte. YAML lit 404, yes ou une date sans guillemets comme
     autre chose que du texte : ils en redeviennent ici. Une liste ou un bloc a
@@ -201,13 +214,18 @@ def _texte(d: dict, champ: str, defaut: Optional[str] = None) -> str:
     v = d.get(champ)
     if v is None:
         v = defaut
-    if v is None or isinstance(v, (dict, list)):
+    if v is None or isinstance(v, _BLOCS):
         raise RuleError(f"Regle {d['id']!r}: {champ} attend un texte, pas {v!r}")
     return str(v)
 
 
+def _ou_liste_vide(v: Any) -> Any:
+    """Rien d'ecrit vaut une liste vide. `false` ou `0`, non : c'est une faute."""
+    return [] if v in (None, "", {}) else v
+
+
 def _phrases(d: dict, champ: str) -> list[str]:
-    v = d.get(champ) or []
+    v = _ou_liste_vide(d.get(champ))
     if not isinstance(v, list) or not all(isinstance(p, str) for p in v):
         raise RuleError(f"Regle {d['id']!r}: {champ} attend une liste de phrases "
                         f"entre guillemets, pas {v!r}")
@@ -245,9 +263,7 @@ class Rule:
         missing = {"id", "verdict", "title", "when"} - set(d)
         if missing:
             raise RuleError(f"Regle {d.get('id', '?')!r}: champs manquants {missing}")
-        # Un nombre fait un id valable, et il reste un nombre dans le JSON.
-        if d["id"] is None or isinstance(d["id"], (dict, list)):
-            raise RuleError(f"id de regle inutilisable: {d['id']!r}")
+        ident = _identifiant(d["id"])
         if _texte(d, "verdict") not in VERDICTS:
             raise RuleError(f"Regle {d['id']!r}: verdict {d['verdict']!r} inconnu "
                             f"(attendu: {sorted(VERDICTS)})")
@@ -288,7 +304,7 @@ class Rule:
             if d.get(f"remediation_{lang}"):
                 remedes[lang] = _texte(d, f"remediation_{lang}").strip()
         return cls(
-            id=d["id"],
+            id=ident,
             scope=scope,
             verdict=d["verdict"],
             priority=priorite,
@@ -380,9 +396,15 @@ def _regles_du_fichier(f: Path) -> list:
     except (yaml.YAMLError, ValueError, RecursionError) as e:
         raise RuleError(f"{f}: {' '.join(str(e).split())}")
     doc = doc or {}                      # fichier vide, ou tout en commentaire
-    if not isinstance(doc, dict) or not isinstance(doc.get("rules") or [], list):
+    regles = _ou_liste_vide(doc.get("rules")) if isinstance(doc, dict) else None
+    if not isinstance(regles, list):
         raise RuleError(f"{f}: une liste de regles est attendue sous `rules:`")
-    return doc.get("rules") or []
+    return regles
+
+
+# Les phrases toutes faites qu'`evaluate` ajoute aux signaux d'un flux, pour
+# les preuves seulement.
+_CONTEXTES = dict.fromkeys(("rtt_context", "dsack_context", "echanges_context"), "")
 
 
 def _sondes(classe) -> list[dict]:
@@ -407,7 +429,10 @@ def _load(base: list[Path], extra_files: Optional[list[str | Path]],
     sondes = _sondes(signaux)
     for f in files:
         for d in _regles_du_fichier(f):
-            r = Rule.from_dict(d)
+            try:
+                r = Rule.from_dict(d)
+            except RecursionError:       # `when: &a [*a]`
+                raise RuleError(f"{f}: une regle dont un bloc se contient lui-meme")
             if r.scope != scope:
                 continue                 # elle sera chargee par l'autre etage
             if r.id in seen_ids:
@@ -430,7 +455,7 @@ def _load(base: list[Path], extra_files: Optional[list[str | Path]],
                     for lang in LANGS:
                         for phrase in (*r.evidence_for(lang),
                                        r.remediation_for(lang)):
-                            _interpole(phrase, sonde)
+                            _interpole(phrase, {**sonde, **_CONTEXTES})
             except RuleError as e:
                 raise RuleError(f"Regle {r.id!r} ({f.name}): {e}")
             rules.append(r)
