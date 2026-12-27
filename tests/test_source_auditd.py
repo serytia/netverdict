@@ -355,6 +355,14 @@ class TestJournalCentral:
             tmp_path, 'node=A type=SYSCALL msg=audit(110.0:7): pid=17 exe="/bin/a"',
             f"{autre}: saddr={self.ADRESSE}") == []
 
+    @pytest.mark.parametrize("ecrit", ["110.100:7", "110.100000:7", "110.1:007"])
+    def test_le_meme_identifiant_ecrit_autrement_reste_le_meme(self, tmp_path, ecrit):
+        """Un collecteur qui reecrit les nombres d'une des deux lignes."""
+        ev, = self._ecrit(
+            tmp_path, 'node=A type=SYSCALL msg=audit(110.100:7): pid=17 exe="/bin/a"',
+            f"node=A type=SOCKADDR msg=audit({ecrit}): saddr={self.ADRESSE}")
+        assert (ev.connection.pid, ev.connection.dst_port) == (17, 443)
+
     def test_chacun_garde_son_process(self, tmp_path):
         evs = self._ecrit(
             tmp_path,

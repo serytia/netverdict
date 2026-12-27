@@ -43,6 +43,7 @@ Choix assumes :
 from __future__ import annotations
 
 import re
+import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -609,9 +610,7 @@ def _records(log, stats: SourceStats) -> Iterator:
                 stats.unparsed += 1
 
 
-def _parse_binary(path: Path, stats: SourceStats, lang: str = DEFAULT_LANG,
-                  copie: Optional[Path] = None) -> list[TimelineEvent]:
-    """`copie` : ou lire les octets quand `path` ne se relit pas (tuyau)."""
+def _python_evtx(lang: str):
     try:
         # Import paresseux : python-evtx est un extra optionnel ([evtx]),
         # jamais charge tant qu'on lit du XML (le cas courant, zero
@@ -619,7 +618,13 @@ def _parse_binary(path: Path, stats: SourceStats, lang: str = DEFAULT_LANG,
         import Evtx.Evtx as evtx
     except ImportError as exc:
         raise ValueError(t("err.evtx_no_lib", lang)) from exc
+    return evtx
 
+
+def _parse_binary(path: Path, stats: SourceStats, lang: str = DEFAULT_LANG,
+                  copie: Optional[Path] = None) -> list[TimelineEvent]:
+    """`copie` : ou lire les octets quand `path` ne se relit pas (tuyau)."""
+    evtx = _python_evtx(lang)
     events: list[TimelineEvent] = []
     try:
         with evtx.Evtx(str(copie or path)) as log:
@@ -665,10 +670,14 @@ def parse(path: str | Path,
         elif path.is_file():
             events = _parse_binary(path, stats, lang)
         else:
-            # python-evtx veut un vrai fichier (mmap).
+            # python-evtx veut un vrai fichier (mmap). S'il manque, on le dit
+            # avant de recopier, par blocs, un journal qui fait parfois 4 Go.
+            _python_evtx(lang)
             with tempfile.TemporaryDirectory() as d:
                 copie = Path(d) / "journal.evtx"
-                copie.write_bytes(head + f.read())
+                with copie.open("wb") as g:
+                    g.write(head)
+                    shutil.copyfileobj(f, g)
                 events = _parse_binary(path, stats, lang, copie)
 
     # Garde-fou constate sur machine reelle : `sysmon -i` SANS config

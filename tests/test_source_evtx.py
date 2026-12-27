@@ -318,6 +318,27 @@ def test_events_lu_par_un_tuyau(tmp_path, genre):
     assert stats.unparsed == 0
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="pas de tuyau nomme ici")
+def test_sans_python_evtx_un_tuyau_n_est_pas_attendu(tmp_path, monkeypatch):
+    """Le dire apres avoir recopie 4 Go de journal n'aide personne."""
+    monkeypatch.setitem(sys.modules, "Evtx", None)
+    tuyau, fini = tmp_path / "tuyau", threading.Event()
+    os.mkfifo(tuyau)
+
+    def ecrit():
+        with tuyau.open("wb") as f:
+            f.write(b"ElfFile\x00")
+            f.flush()
+            fini.wait(10)
+    ecrivain = threading.Thread(target=ecrit, daemon=True)
+    ecrivain.start()
+    with pytest.raises(ValueError, match="python-evtx"):
+        parse(tuyau)
+    assert ecrivain.is_alive()
+    fini.set()
+    ecrivain.join(5)
+
+
 @pytest.mark.skipif(not (_EVTX_LIB_PRESENT and sys.platform == "win32"
                          and os.environ.get("GITHUB_ACTIONS")),
                     reason="exporte le journal de la machine : sur un runner Windows jetable, jamais sur un poste")

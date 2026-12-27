@@ -250,10 +250,10 @@ def parse(path: str | Path,
             continue
         saw_valid_record = True
         rtype = m.group("type")
-        cle = m.group("node", "ts", "serial")
+        ts = float(m.group("ts"))
+        cle = m.group("node"), ts, m.group("serial").lstrip("0")
 
         if rtype == "SYSCALL":
-            ts = float(m.group("ts"))
             syscalls[cle] = (ts, _parse_fields(m.group("rest")))
         elif rtype == "SOCKADDR":
             fields = _parse_fields(m.group("rest"))
