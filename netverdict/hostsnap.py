@@ -66,7 +66,9 @@ def _inattendu(champ: str, valeur, lang: str) -> ValueError:
 def _objets(data: dict, champ: str, lang: str) -> list[dict]:
     """Une liste d'objets, vide si le champ manque ou s'il est vide.
     PowerShell 5.1 ecrit [null] la ou il n'y avait rien a lister."""
-    brut = data.get(champ) or []
+    brut = data.get(champ)
+    if brut in (None, "", {}):
+        return []
     if isinstance(brut, list):
         lus = [o for o in brut if o is not None]
         if all(isinstance(o, dict) for o in lus):
@@ -93,10 +95,10 @@ def _nombre(objet: dict, champ: str, en: type, lang: str):
 def _nom(objet: dict, champ: str, lang: str) -> str:
     """Un nom ou une adresse, "" s'il manque. Nettoye ici, une fois : il vient
     d'un fichier, et finit dans un terminal."""
-    v = objet.get(champ) or ""
+    v = objet.get(champ)
     if isinstance(v, (dict, list)):
         raise _inattendu(champ, v, lang)
-    return clean_changes_text(str(v))
+    return clean_changes_text(str(v or ""))
 
 
 class _Socket(NamedTuple):

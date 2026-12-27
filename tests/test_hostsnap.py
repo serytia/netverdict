@@ -132,6 +132,11 @@ def _analyse(fixtures, tmp_path, contenu, *options):
     ({"connections": [{"pid": [5]}]}, "pid: [5]"),
     ({"connections": [{"process": {"nom": "java"}}]}, "process: {'nom': 'java'}"),
     ({"host": ["srv"]}, "host: ['srv']"),
+    # Vide aussi : une adresse vide passait pour une ecoute sur toutes.
+    ({"host": []}, "host: []"),
+    ({"connections": [{"local_ip": {}, "local_port": 5432, "pid": 7, "process": "java"}]}, "local_ip: {}"),
+    ({"connections": False}, "connections: False"),
+    ({"top_cpu": 0}, "top_cpu: 0"),
     ({"top_cpu": [{"pid": 5, "cpu_pct": "fort"}]}, "cpu_pct: 'fort'"),
     ({"top_cpu": [{"pid": [5]}]}, "pid: [5]"),
     ({"cpu_pct": "beaucoup"}, "cpu_pct: 'beaucoup'"),
@@ -149,6 +154,7 @@ def test_un_champ_absent_nul_ou_vide_n_est_pas_une_faute(fixtures, tmp_path, cap
     for vide in ({}, {"host": None, "connections": None, "top_cpu": None, "cpu_pct": None},
                  {"host": "", "connections": [None], "top_cpu": [None], "cpu_pct": ""},
                  {"connections": "", "top_cpu": "", "cpu_pct": "NaN", "disk_busy_pct": float("nan")},
+                 {"connections": {}, "top_cpu": {}},
                  {"connections": [{}, {"pid": None, "local_port": None}], "top_cpu": [{"pid": 5}, {}]}):
         assert _analyse(fixtures, tmp_path, vide, "--json") == 1
         contexte = json.loads(capsys.readouterr().out)["flows"][0]["host_context"]
