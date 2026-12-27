@@ -168,7 +168,7 @@ def test_tz_known_false_est_propage():
 
 
 def test_un_seul_evenement_mal_date_rend_toute_la_rafale_approximative():
-    evs = _rafale(899) + [_ev(T0 + 59.5, tz_known=False)]
+    evs = _rafale(899) + [_ev(T0 + 30.5, tz_known=False)]
     assert detect_bursts(evs)[0].tz_known is False
 
 
@@ -227,16 +227,50 @@ def test_une_rafale_a_cheval_commence_avant_la_minute_qui_la_revele():
     assert 1300 <= r.lines <= 1302
 
 
+def test_une_minute_au_rythme_habituel_n_avance_pas_la_rafale():
+    """Dix lignes ecrites d'un coup toutes les minutes, dont un lot 10 s avant
+    l'incident : si serrees, elles passaient pour le debut de la rafale."""
+    lots = [_ev(T0 + 60 * m + 50) for m in range(20) for _ in range(10)]
+    r, = detect_bursts(lots + _serre(20 * 60, 600))
+    assert (r.ts, r.lines) == (T0 + 20 * 60, 600)
+
+
 def test_un_silence_dans_la_rafale_ne_la_raccourcit_pas():
     r, = detect_bursts(_serre(5, 150) + _serre(55, 150))
     assert (r.ts, r.end, r.lines) == (T0 + 5, T0 + 58, 300)
 
 
 def test_deux_rafales_ne_se_partagent_pas_les_lignes_qui_les_separent():
-    """La minute du milieu reste sous le seuil et touche les deux."""
-    evs = _rafale(300, seau=40) + _rafale(150, seau=41) + _rafale(300, seau=42)
-    a, b = detect_bursts(_calme(2, 20) + evs)
-    assert (a.ts, a.lines, b.ts, b.lines) == (T0 + 2400, 450, T0 + 2520, 300)
+    """La minute du milieu reste sous le seuil et touche les deux. Ses lignes
+    vont a celle qu'elles prolongent, ou a aucune."""
+    lentes = _rafale(300, seau=40) + _rafale(150, seau=41) + _rafale(300, seau=42)
+    a, b = detect_bursts(_calme(2, 20) + lentes)
+    assert (a.ts, a.lines, b.ts, b.lines) == (T0 + 2400, 300, T0 + 2520, 300)
+    # 50 s de silence, puis une seconde rafale qui commence avant sa minute.
+    a, b = detect_bursts(_calme(2, 5) + _serre(410, 210, 21)
+                         + _serre(470, 100, 10) + _serre(480, 200, 20))
+    assert (a.ts, a.end, a.lines) == (T0 + 410, T0 + 420, 210)
+    assert (b.ts, b.end, b.lines) == (T0 + 470, T0 + 490, 300)
+
+
+def test_des_lignes_suivies_d_un_long_silence_ne_sont_pas_la_rafale():
+    """45 lignes, 45 s sans rien, puis 210 erreurs : datee des 45 premieres,
+    la rafale passait pour contemporaine d'un scan fini depuis 25 s."""
+    r, = detect_bursts(_calme(2, 5) + _serre(315, 45) + _serre(360, 210, 42))
+    assert (r.ts, r.end, r.lines) == (T0 + 360, T0 + 365, 210)
+
+
+def test_un_bruit_de_fond_regulier_n_est_pas_la_rafale():
+    """Un extrait de deux minutes : trop court pour connaitre le rythme
+    habituel, mais une ligne par seconde n'en fait pas une."""
+    r, = detect_bursts(_serre(0, 105, 1) + _serre(105, 200, 20))
+    assert (r.ts, r.end, r.lines) == (T0 + 105, T0 + 115, 200)
+
+
+def test_une_minute_a_peine_au_dessus_du_seuil_garde_toutes_ses_lignes():
+    """Sans son bruit de fond, il ne resterait pas de quoi faire une rafale."""
+    r, = detect_bursts(_serre(3, 5, 1) + _serre(40, 197))
+    assert (r.ts, r.end, r.lines) == (T0 + 3, T0 + 44, 202)
 
 
 # --- 3. Non-regression sur le corpus de demonstration -----------------------

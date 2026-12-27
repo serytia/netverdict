@@ -99,25 +99,34 @@ def _baseline(counts: list[int]) -> float:
     return float(median(sorted(counts)[:-2]))
 
 
-def _coeur(lignes: list[TimelineEvent], rythme: float) -> list[TimelineEvent]:
-    """Les lignes de la rafale, sans le bruit de fond qui l'entoure.
+def _lignes_de_la_rafale(avant: list[TimelineEvent], chauds: list[list[TimelineEvent]],
+                         apres: list[TimelineEvent], seuil: float,
+                         bucket_s: int) -> list[TimelineEvent]:
+    """Les lignes d'une suite de seaux chauds, sans le bruit de fond autour.
 
-    La suite de lignes qui depasse le plus `rythme` lignes par seconde (somme
-    maximale, en une passe). Un seau, lui, commence a la minute ronde : dater
-    la rafale de son seau faisait dire « commencee pendant le scan » d'une
-    rafale venue 41 s apres.
+    Un seau commence a la minute ronde, une rafale non : la dater de son seau
+    faisait dire « commencee pendant le scan » d'une rafale venue 41 s apres.
+    Elle commence a la ligne ou le compte a pris le plus de retard sur le
+    rythme du seuil, et finit a celle ou il a pris le plus d'avance. On regarde
+    un seau de plus de chaque cote, reste froid : elle a pu y commencer.
     """
-    debut = fin = depart = 0
-    somme = record = 0.0
-    for i, e in enumerate(lignes):
-        if i:
-            somme -= rythme * (e.ts - lignes[i - 1].ts)
-        if somme <= 0:
-            depart, somme = i, 0.0
-        somme += 1
-        if somme > record:
-            debut, fin, record = depart, i, somme
-    return lignes[debut:fin + 1]
+    lignes = [*avant, *(e for seau in chauds for e in seau), *apres]
+
+    def avance(i: int) -> float:
+        return i - lignes[i].ts * seuil / bucket_s
+
+    # Coupe la ou il resterait trop peu de lignes pour faire une rafale, un
+    # seau n'est pas coupe : ses lignes n'en font une qu'ensemble.
+    fin_du_premier = len(avant) + len(chauds[0])
+    debut = min(range(fin_du_premier), key=avance)
+    if fin_du_premier - debut < seuil:
+        debut = len(avant)
+    fin_du_dernier = len(lignes) - len(apres)
+    debut_du_dernier = fin_du_dernier - len(chauds[-1])
+    fin = max(range(debut_du_dernier, len(lignes)), key=avance) + 1
+    if fin - debut_du_dernier < seuil:
+        fin = fin_du_dernier
+    return lignes[debut:fin]
 
 
 def detect_bursts(events: Iterable[TimelineEvent], bucket_s: int = 60,
@@ -165,16 +174,12 @@ def detect_bursts(events: Iterable[TimelineEvent], bucket_s: int = 60,
         par_min = 60.0 / bucket_s
         fini = float("-inf")
         for run in _runs(chauds, bucket_s):
-            # Un seau de plus de chaque cote : une rafale commence rarement a
-            # la minute ronde, et ses premieres lignes peuvent tomber dans un
-            # seau reste sous le seuil. `fini` : deux rafales ne se partagent
-            # pas les lignes du seau qui les separe.
-            autour = range(run[0] - bucket_s, run[-1] + 2 * bucket_s, bucket_s)
-            # Un cinquieme du seuil, donc au moins quatre fois le rythme
-            # habituel (`ratio` vaut 20) : le bruit de fond reste dehors, et un
-            # silence de quelques secondes ne raccourcit pas la rafale.
-            lignes = _coeur([e for b in autour for e in seaux.get(b, ())
-                             if e.ts > fini], seuil / (5 * bucket_s))
+            # `fini` : deux rafales ne se partagent pas les lignes du seau
+            # qui les separe.
+            lignes = _lignes_de_la_rafale(
+                [e for e in seaux.get(run[0] - bucket_s, ()) if e.ts > fini],
+                [seaux[b] for b in run], seaux.get(run[-1] + bucket_s, []),
+                seuil, bucket_s)
             debut, fini = lignes[0].ts, lignes[-1].ts
             fin = fini + 1.0      # le syslog date a la seconde
             pic = round(max(len(seaux[b]) for b in run) * par_min)
