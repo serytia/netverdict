@@ -390,6 +390,21 @@ def test_un_syn_isole_ne_coupe_pas_la_chronologie_d_une_panne_udp(tmp_path, caps
             ["Service arrete"] if fenetree else ["Service arrete", "Trop tard"])
 
 
+def test_un_paquet_tcp_seul_apres_une_heure_de_silence_ferme_la_fenetre(tmp_path, capsys):
+    """Une connexion muette, puis un RST : ce qui l'a precede l'explique. Date
+    aussi loin des autres, un paquet qui n'est pas TCP passe pour mal date."""
+    changes = tmp_path / "pare-feu.json"
+    changes.write_text(json.dumps([{"ts": 8990, "message": "Regle rechargee"}]))
+    session = [_tcp(1000 + i, CLIENT, SERVEUR, 40123, 5432, TH_PUSH | TH_ACK, 10 + i, 1, b"x")
+               for i in range(3)]
+    rst = _tcp(9000, SERVEUR, CLIENT, 5432, 40123, dpkt.tcp.TH_RST, 1, 0)
+    for dernier, attendu in ((rst, ["Regle rechargee"]), (udp(9000, CLIENT, SERVEUR, 1, 2), [])):
+        capture = _ecrire_pcap(tmp_path / "c.pcap", [*session, dernier])
+        main(["analyze", str(capture), "--changes", str(changes), "--json"])
+        report = json.loads(capsys.readouterr().out)
+        assert [e["message"] for e in report["timeline"]["events"]] == attendu
+
+
 def test_cli_strategie_intune_sur_deux_resolutions_et_temoin(tmp_path, capsys):
     # Reconstitution synthetique du cas TXT du lab. Le temoin est lui aussi
     # dans la fenetre, donc seule sa sante explique l'absence de suspects.

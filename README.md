@@ -133,8 +133,9 @@ Here is a two-line `changes.jsonl` export.
 ```
 
 The timeline window starts 15 minutes before the first packet of the capture
-and ends at the last one, whatever their protocol. With no TCP packets, all
-imported times are kept.
+and ends at the last one, whatever their protocol. A last packet that is not
+TCP and comes more than an hour after all the others does not count: its date
+is usually wrong. With no TCP packets, all imported times are kept.
 For each imported event and suspect, `source` names the producer and
 `source_file` identifies the input file in the read counts, for example
 `changes:changes.jsonl`. When names collide, the next file gets `#2`, then `#3`.

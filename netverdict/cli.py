@@ -242,7 +242,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         # sans le moindre signal — meme panne muette que celle corrigee dans
         # correlate.py, et elle deplace les evenements de plusieurs decennies.
         # Tous protocoles : une capture DNS ou UDP seule a une date, elle aussi.
-        fin_capture = cap.t_fin_fiable
+        fin_capture = cap.t_fin_journaux
         if fin_capture is not None:
             from datetime import datetime as _dt, timezone as _tz
             try:
@@ -316,7 +316,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         # sont celles de TOUS les paquets : un seul SYN avant une panne UDP
         # arretait la chronologie a ce SYN, et le changement qui l'expliquait
         # n'etait plus propose.
-        timeline = timeline.window(cap.t_first_seen, cap.t_fin_fiable)
+        timeline = timeline.window(cap.t_first_seen, cap.t_fin_journaux)
 
     # UN seul rendu JSON, partage entre --json et --explain. Deux appels
     # separes avaient deja diverge une fois : celui d'--explain omettait le

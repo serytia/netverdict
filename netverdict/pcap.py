@@ -324,6 +324,16 @@ class Capture:
             return self.t_avant_dernier
         return self.t_last_seen
 
+    @property
+    def t_fin_journaux(self) -> Optional[float]:
+        """Fin de capture pour les JOURNAUX : t_fin_fiable, ou le dernier
+        paquet TCP s'il est plus tardif. Seul apres une heure de silence, il
+        n'est pas aberrant pour autant : c'est la session muette qu'un pare-feu
+        a oubliee, et le changement qui l'explique le precede de peu."""
+        if self.tcp_packets:
+            return max(self.t_fin_fiable, self.tcp_packets[-1].ts)
+        return self.t_fin_fiable
+
 
 PCAP_MAGICS = {b"\xa1\xb2\xc3\xd4", b"\xd4\xc3\xb2\xa1",   # pcap classique (big/little)
                b"\xa1\xb2\x3c\x4d", b"\x4d\x3c\xb2\xa1"}   # pcap nanoseconde
