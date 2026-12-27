@@ -297,12 +297,13 @@ class Rule:
             # de test : le champ nu est fixe en francais par construction).
             if lang == "fr":
                 continue
-            if d.get(f"title_{lang}"):
-                titres[lang] = _texte(d, f"title_{lang}")
-            if d.get(f"evidence_{lang}"):
-                preuves[lang] = _phrases(d, f"evidence_{lang}")
-            if d.get(f"remediation_{lang}"):
-                remedes[lang] = _texte(d, f"remediation_{lang}").strip()
+            if titre := _texte(d, f"title_{lang}", ""):
+                titres[lang] = titre
+            if phrases := _phrases(d, f"evidence_{lang}"):
+                preuves[lang] = phrases
+            if remede := _texte(d, f"remediation_{lang}", "").strip():
+                remedes[lang] = remede
+        sauf = _ou_liste_vide(d.get("unless"))
         return cls(
             id=ident,
             scope=scope,
@@ -311,7 +312,7 @@ class Rule:
             confidence=_texte(d, "confidence", "moyenne"),
             title=_texte(d, "title"),
             when=Clause.parse(d["when"]),
-            unless=Clause.parse({"any": d["unless"]}) if d.get("unless") else None,
+            unless=Clause.parse({"any": sauf}) if sauf != [] else None,
             evidence=_phrases(d, "evidence"),
             remediation=_texte(d, "remediation", "").strip(),
             notice=notice,
@@ -395,7 +396,8 @@ def _regles_du_fichier(f: Path) -> list:
         raise RuleError(f"{f}: {e.strerror or e}")
     except (yaml.YAMLError, ValueError, RecursionError) as e:
         raise RuleError(f"{f}: {' '.join(str(e).split())}")
-    doc = doc or {}                      # fichier vide, ou tout en commentaire
+    if doc in (None, "", []):            # fichier vide, ou tout en commentaire
+        doc = {}
     regles = _ou_liste_vide(doc.get("rules")) if isinstance(doc, dict) else None
     if not isinstance(regles, list):
         raise RuleError(f"{f}: une liste de regles est attendue sous `rules:`")

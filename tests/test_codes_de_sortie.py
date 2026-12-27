@@ -38,6 +38,7 @@ FAUTES = {
     "date impossible": "rules: 2026-13-45\n",
     "rules n'est pas une liste": "rules: 5\n",
     "rules vaut faux": "rules: false\n",
+    "fichier qui vaut faux": "false\n",
     "tiret oublie": "rules:\n  id: r1\n  verdict: APP\n",
     "liste sans rules": "- {id: r1}\n",
     "regle en une phrase": "rules: [abc]\n",
@@ -53,6 +54,10 @@ FAUTES = {
     "preuve sans tiret": _regle(evidence="une phrase"),
     "preuve lue comme un bloc": _regle(evidence=[{"client": "x"}]),
     "preuves valent faux": _regle(evidence=False),
+    "unless vaut faux": _regle(unless=False),
+    "titre traduit en liste": _regle(title_en=[]),
+    "preuves traduites valent faux": _regle(evidence_en=False),
+    "remede traduit en bloc": _regle(remediation_en={}),
     "accolade ouverte": _regle(evidence=["{client"]),
     "accolade dans la traduction": _regle(remediation_en="{client"),
     "attribut inconnu": _regle(evidence=["{client.nom}"]),
@@ -94,7 +99,8 @@ def test_ce_qui_etait_accepte_le_reste(tmp_path, capsys, fixtures):
     comme un nombre s'affiche, une priorite entre guillemets se lit."""
     f = _fichier(tmp_path, _regle(id=100200, title=404, priority="99",
                                   evidence=["{rtt_ms_p50:.1f} ms, {client}"],
-                                  remediation=None))
+                                  remediation=None, unless="", title_en="",
+                                  evidence_en={}, remediation_en=None))
     assert main(["analyze", str(fixtures["clean"]), "--rules", str(f), "--json"]) == 1
     m = json.loads(capsys.readouterr().out)["flows"][0]["matches"][0]
     assert (m["rule"], m["title"], m["remediation"]) == (100200, "404", "")
@@ -116,7 +122,7 @@ def test_un_id_que_yaml_ne_lit_pas_comme_du_texte(tmp_path, capsys, fixtures, ec
     assert str(rendu) in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("vide", ["", "# rien\n", "rules:\n", "rules: []\n", "rules: {}\n", 'rules: ""\n'])
+@pytest.mark.parametrize("vide", ["", "# rien\n", "[]\n", "rules:\n", "rules: []\n", "rules: {}\n", 'rules: ""\n'])
 def test_un_fichier_sans_regle_n_est_pas_une_faute(tmp_path, capsys, fixtures, vide):
     f = tmp_path / "regles.yaml"
     f.write_text(vide)
