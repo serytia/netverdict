@@ -402,7 +402,9 @@ imagine ; l'execution reelle decrit celui qui existe.
   appariees par leur identifiant de transaction, et le verdict affiche le
   debut du nom suivi de `...` ; quand la coupe ne prend que le type, il
   s'affiche `?`. L'identifiant et le code de reponse (RCODE) vivent dans
-  les 12 premiers octets du message. Ce que la coupe fausse, c'est
+  les 12 premiers octets du message ; un code etendu (BADVERS, BADCOOKIE) a
+  son complement a la fin, et sans lui BADVERS se lit NOERROR. Ce que la
+  coupe fausse, c'est
   surtout le regroupement des questions en resolutions et le rattachement
   des reponses : sans le nom entier ou sans le type, deux questions
   differentes peuvent se lire comme une seule reemise, une reemission

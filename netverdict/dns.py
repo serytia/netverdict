@@ -178,11 +178,13 @@ def _read_question(buf: bytes) -> tuple[Optional[str], Optional[int]]:
 
 
 def _apres_nom(buf: bytes, pos: int) -> int:
-    """La position qui suit un nom. Un pointeur de compression le termine."""
+    """La position qui suit un nom. Un pointeur de compression le termine : il
+    renvoie a un nom deja ecrit, donc situe plus haut."""
+    debut = pos
     while 0 < (n := buf[pos]) < 0x40:
         pos += 1 + n
-    if 0x40 <= n < 0xC0:
-        raise IndexError("etiquette DNS inconnue")
+    if 0x40 <= n < 0xC0 or (n and ((n & 0x3F) << 8 | buf[pos + 1]) >= debut):
+        raise IndexError("nom DNS illisible")
     return pos + (2 if n else 1)
 
 
@@ -530,10 +532,11 @@ def _noms_compatibles(a: str, b: str) -> bool:
     return x == y
 
 
-def _meme_nom(a: "DnsResolution", b: "DnsResolution") -> bool:
-    if not (a.qname_truncated or b.qname_truncated):
-        return a.qname.lower() == b.qname.lower()
-    return _noms_compatibles(a.qname, b.qname)
+def _porte_le_nom(m: DnsMsg, res: "DnsResolution") -> bool:
+    if m.qname is not None and not res.qname_truncated:
+        return m.qname.lower() == res.qname.lower()
+    nom = m.qname or m.qname_partial
+    return bool(nom) and _noms_compatibles(nom, res.qname)
 
 
 def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = None,
@@ -736,11 +739,19 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
             res.resolvers.append(m.dst)
 
     tcp53 = list(tcp53 or [])
+    # (client, resolveur) -> reponses lues en TCP, y compris celles dont la
+    # question manque a la capture.
+    en_tcp: dict[tuple, list[DnsMsg]] = {}
+    for m in ordered:
+        if m.is_response and m.over_tcp:
+            en_tcp.setdefault((m.dst, m.src), []).append(m)
     for res in resolutions:
         if res.response is None:
+            # A la microseconde : la difference de deux flottants rend un rien
+            # plus de 5 s pour un ecart de 5 s pile.
             res.capture_ends_first = (
                 capture_end is not None
-                and capture_end - res.t_last_attempt <= CAPTURE_TAIL_S)
+                and round(capture_end - res.t_last_attempt, 6) <= CAPTURE_TAIL_S)
         if res.response is not None and res.response.dns_truncated:
             # Le repli suit la reponse tronquee, et de pres : une connexion
             # ouverte dix minutes plus tard porte une autre question, et
@@ -764,12 +775,10 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
             # volontairement ignore (getaddrinfo emet A et AAAA pour le meme
             # nom, et un repli TCP reussi sur l'un vaut pour l'autre).
             reponse_tcp = any(
-                autre.response is not None and autre.response.over_tcp
-                and _meme_nom(autre, res)
-                and autre.client == res.client
-                and autre.response.src in res.resolvers
-                and autre.response.ts >= res.response.ts
-                for autre in resolutions if autre is not res)
+                m is not res.response and m.ts >= res.response.ts
+                and _porte_le_nom(m, res)
+                for resolveur in res.resolvers
+                for m in en_tcp.get((res.client, resolveur), ()))
             res.tcp_retry_ok = reponse_tcp or any(
                 len(t) > 3 and t[3] for t in candidats)
     return resolutions

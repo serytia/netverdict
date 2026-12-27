@@ -55,6 +55,7 @@ def test_un_type_inconnu_ne_coute_pas_les_adresses(voisin):
     _rr(A, V4)[:-1],                                    # donnees coupees
     _rr(A, V4, nom=b"\x80abc"),                         # etiquette reservee
     _rr(A, V4, nom=b"\x3fabc"),                         # nom plus long que le message
+    _rr(A, V4, nom=b"\xc0\x60"),                        # renvoi a un nom qui n'est pas encore ecrit
 ])
 def test_une_liste_partielle_ne_passe_pas_pour_complete(mauvais):
     m = _lit(_reponse([_rr(A, V4), mauvais]))
@@ -97,6 +98,7 @@ def test_la_lecture_vaut_celle_de_dpkt_sur_ce_qu_il_sait_lire():
 
 # ------------------------------------------------------------ reprise en TCP
 
+@pytest.mark.parametrize("question_vue", [True, False], ids=["", "question perdue"])
 @pytest.mark.parametrize(("delai", "autre_nom", "regle"), [
     (0.01, None, []), (29.0, None, []),
     # Une simple connexion, plus tard, est celle d'une autre question.
@@ -105,13 +107,15 @@ def test_la_lecture_vaut_celle_de_dpkt_sur_ce_qu_il_sait_lire():
     # Le meme nom, repondu en TCP : meme tardif, « aucune reprise » serait faux.
     (0.01, "api.corp", []), (60.0, "api.corp", []), (600.0, "api.corp", [])])
 def test_une_reprise_en_tcp_suit_de_pres_la_reponse_tronquee(
-        dns_rules, delai, autre_nom, regle):  # noqa: F811
+        dns_rules, delai, autre_nom, regle, question_vue):  # noqa: F811
     msgs = [msg(0.0, qname="api.corp"), msg(0.002, response=True, tc=True, qname="api.corp")]
     if autre_nom:
         msgs += [msg(0.004 + delai, txid=7, qname=autre_nom),
                  msg(0.006 + delai, txid=7, qname=autre_nom, response=True)]
         for m in msgs[2:]:
             m.over_tcp = True
+        if not question_vue:
+            del msgs[2]
     tcp53 = [(0.002 + delai, POSTE, RESOLVER, True)]
     assert _regles(dns_rules, build_resolutions(msgs, 700.0, tcp53)[0], 700.0) == regle
 
@@ -162,9 +166,11 @@ def test_a_et_aaaa_recues_ensemble_gardent_chacune_sa_duree():
         assert [liens[i].latency_ms for i in (0, 1)] == pytest.approx([500.0, 250.0])
 
 
-@pytest.mark.parametrize(("fin", "regle"), [
-    (4.999, "dns-unanswered-capture-too-short"), (5.0, "dns-unanswered-capture-too-short"),
-    (5.001, "dns-no-answer")])
-def test_a_cinq_secondes_pile_une_seule_regle_parle(dns_rules, fin, regle):  # noqa: F811
-    res, = build_resolutions([msg(0.0)], fin)
+@pytest.mark.parametrize(("question", "fin", "regle"), [
+    (0.0, 4.999, "dns-unanswered-capture-too-short"), (0.0, 5.0, "dns-unanswered-capture-too-short"),
+    # Les memes 5 s, que l'arrondi des flottants rend un rien plus longues.
+    (1023.000001, 1028.000001, "dns-unanswered-capture-too-short"),
+    (1023.000001, 1028.000002, "dns-no-answer"), (0.0, 5.001, "dns-no-answer")])
+def test_a_cinq_secondes_pile_une_seule_regle_parle(dns_rules, question, fin, regle):  # noqa: F811
+    res, = build_resolutions([msg(question)], fin)
     assert _regles(dns_rules, res, fin) == [regle]
