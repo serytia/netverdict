@@ -123,7 +123,7 @@ $snapshot = [pscustomobject]@{
     connections   = @($conns)
     top_cpu       = @($topCpu)
 }
-$snapshot | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 $snap
+$snapshot | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 -LiteralPath $snap
 
 # --- Fin de capture et conversion -------------------------------------------
 Start-Sleep -Seconds ([math]::Max(1, $DurationSec - [int]($DurationSec / 2)))
@@ -139,7 +139,7 @@ pktmon filter remove | Out-Null
 if ($echec -or -not $converti.Length -or $converti.LastWriteTimeUtc -eq $avant) {
     Stop-Capture "pktmon n'a pas converti la capture : $reponse`nElle reste dans $etl (pktmon etl2pcap `"$etl`" -o `"$pcap`")"
 }
-Remove-Item $etl -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $etl -ErrorAction SilentlyContinue
 
 Write-Host ""
 Write-Host "Bundle pret :"

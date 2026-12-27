@@ -121,14 +121,14 @@ function Start-Sleep { }
 windows = pytest.mark.skipif(sys.platform != "win32", reason="capture.ps1 est pour Windows")
 
 
-def _capture_windows(tmp_path, cas="", admin="$true"):
+def _capture_windows(tmp_path, cas="", admin="$true", nom="lot"):
     texte = (SCRIPTS / "capture.ps1").read_text(encoding="utf-8")
     test = "if (-not $isAdmin)"
     assert texte.count(test) == 1
     essai = tmp_path / "essai.ps1"
     essai.write_text(f"{FAUX_WINDOWS}\n& {{\n{texte.replace(test, f'if (-not {admin})')}\n}}"
                      " -DurationSec 1 -OutDir $env:NV_LOT\n", encoding="utf-8-sig")
-    lot = tmp_path / "lot"
+    lot = tmp_path / nom
     lot.mkdir()
     (lot / "capture.pcapng").write_text("celui d'avant")
     p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(essai)],
@@ -162,6 +162,20 @@ def test_une_panne_de_pktmon_rend_2_et_se_dit(tmp_path, cas, admin, phrase, trac
     assert "Bundle pret" not in out and phrase in err
     # La trace est entiere quand seule la conversion rate : elle reste.
     assert (lot / "capture.etl").exists() is trace_gardee
+
+
+@windows
+def test_un_dossier_entre_crochets_n_en_touche_pas_un_autre(tmp_path):
+    """Un crochet est un joker pour PowerShell : « lot[1] » designe « lot1 ».
+    L'etat de la machine s'y ecrivait, et la trace qui s'y trouvait partait."""
+    voisin = tmp_path / "lot1"
+    voisin.mkdir()
+    for nom in ("capture.etl", "snapshot.json"):
+        (voisin / nom).write_text("a garder")
+    code, out, err, lot = _capture_windows(tmp_path, nom="lot[1]")
+    assert (code, err) == (0, "")
+    assert sorted(f.name for f in lot.iterdir()) == ["capture.pcapng", "snapshot.json"]
+    assert [f.read_text() for f in voisin.iterdir()] == ["a garder"] * 2
 
 
 @pytest.mark.skipif(not (sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS")),
