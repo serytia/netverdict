@@ -131,6 +131,18 @@ def test_la_suite_d_un_datagramme_ipv6_n_est_pas_une_conversation(tmp_path, caps
     assert _comptes_bouclent(d["stats"])
 
 
+@pytest.mark.parametrize("chaine", [(), (HOP_BY_HOP,)], ids=["direct", "hop-by-hop"])
+def test_une_erreur_sur_la_suite_d_un_datagramme_n_accuse_personne(tmp_path, capsys, chaine):
+    """Ses donnees, lues comme des ports, designaient une conversation qui n'y
+    est pour rien : « refuse par un pare-feu », code 1."""
+    envoi = _ip6(C6, S6, UDP, _udp(123, 123, b"\x00" * 48))
+    erreur = _ip6(R6, C6, ICMP6, struct.pack("!BBHI", 1, 1, 0, 0) + _suite_de_fragment(chaine))
+    f = _pcap(tmp_path / "cite.pcap", [(1_000_000, envoi), (1_500_000, erreur)])
+    code, d, _ = _analyse(capsys, f)
+    assert (code, d["stats"]["udp"], d["stats"]["icmp"]) == (0, 1, 1)
+    assert read_capture(f).icmp_events == []
+
+
 def test_un_premier_fragment_garde_ses_ports(tmp_path):
     """Le premier fragment porte l'en-tete UDP : il se lit comme avant."""
     premier = _ip6(C6, S6, HOP_BY_HOP, bytes([FRAGMENT, 0, 1, 4, 0, 0, 0, 0])

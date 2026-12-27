@@ -631,7 +631,9 @@ def _extract_icmp_event(ts: float, ip, corps, icmp_type: int,
         # Le transport embarque est souvent tronque a 8 octets : dpkt peut ne
         # pas produire un objet TCP complet, on lit les ports a la main.
         transport = bytes(orig.data) if not isinstance(orig.data, bytes) else orig.data
-        if len(transport) < 4:
+        # La suite d'un datagramme fragmente n'a pas de ports : lus dans ses
+        # donnees, ils designeraient une autre conversation.
+        if len(transport) < 4 or _fragment_non_premier(orig):
             return None
         sport, dport = struct.unpack("!HH", transport[:4])
         # IPv4 porte le protocole dans `p`, IPv6 dans `nxt`. Une extension
