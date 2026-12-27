@@ -97,21 +97,22 @@ def test_la_lecture_vaut_celle_de_dpkt_sur_ce_qu_il_sait_lire():
 
 # ------------------------------------------------------------ reprise en TCP
 
-@pytest.mark.parametrize(("delai", "regle"), [
-    (0.01, []), (29.0, []),
-    (31.0, ["dns-truncated-no-tcp-retry"]), (600.0, ["dns-truncated-no-tcp-retry"])])
-@pytest.mark.parametrize("preuve", ["connexion", "reponse"])
+@pytest.mark.parametrize(("delai", "autre_nom", "regle"), [
+    (0.01, None, []), (29.0, None, []),
+    # Une simple connexion, plus tard, est celle d'une autre question.
+    (31.0, None, ["dns-truncated-no-tcp-retry"]), (600.0, None, ["dns-truncated-no-tcp-retry"]),
+    (600.0, "tiers.corp", ["dns-truncated-no-tcp-retry"]),
+    # Le meme nom, repondu en TCP : meme tardif, « aucune reprise » serait faux.
+    (0.01, "api.corp", []), (60.0, "api.corp", []), (600.0, "api.corp", [])])
 def test_une_reprise_en_tcp_suit_de_pres_la_reponse_tronquee(
-        dns_rules, delai, regle, preuve):  # noqa: F811
-    msgs = [msg(0.0), msg(0.002, response=True, tc=True)]
-    tcp53 = []
-    if preuve == "connexion":
-        tcp53 = [(0.002 + delai, POSTE, RESOLVER, True)]
-    else:
-        plus_tard = [msg(0.002 + delai, txid=7), msg(0.004 + delai, response=True, txid=7)]
-        for m in plus_tard:
+        dns_rules, delai, autre_nom, regle):  # noqa: F811
+    msgs = [msg(0.0, qname="api.corp"), msg(0.002, response=True, tc=True, qname="api.corp")]
+    if autre_nom:
+        msgs += [msg(0.004 + delai, txid=7, qname=autre_nom),
+                 msg(0.006 + delai, txid=7, qname=autre_nom, response=True)]
+        for m in msgs[2:]:
             m.over_tcp = True
-        msgs += plus_tard
+    tcp53 = [(0.002 + delai, POSTE, RESOLVER, True)]
     assert _regles(dns_rules, build_resolutions(msgs, 700.0, tcp53)[0], 700.0) == regle
 
 

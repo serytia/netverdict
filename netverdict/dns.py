@@ -745,15 +745,15 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
             # Le repli suit la reponse tronquee, et de pres : une connexion
             # ouverte dix minutes plus tard porte une autre question, et
             # effacait le verdict.
-            limite = res.response.ts + NEW_RESOLUTION_GAP_S
             candidats = [t for t in tcp53
-                         if res.response.ts - 1.0 <= t[0] <= limite
+                         if -1.0 <= t[0] - res.response.ts <= NEW_RESOLUTION_GAP_S
                          and t[1] == res.client and t[2] in res.resolvers]
             res.tcp_retry_seen = bool(candidats)
             # Une connexion TCP etablie prouve que le repli a pu commencer ;
             # une REPONSE DNS lue sur ce TCP prouve qu'il a abouti. La seconde
             # preuve est meilleure et prime quand elle existe : une session
-            # etablie peut tres bien se faire couper avant la reponse.
+            # etablie peut tres bien se faire couper avant la reponse. Elle
+            # vaut meme tardive : TCP/53 passe, le pare-feu n'y est pour rien.
             # Le repli doit venir du MEME client et du MEME resolveur. Sans
             # ces deux filtres - presents deux lignes plus haut pour
             # `tcp_retry_seen`, absents ici - n'importe quelle reussite TCP/53
@@ -769,7 +769,6 @@ def build_resolutions(msgs: Iterable[DnsMsg], capture_end: Optional[float] = Non
                 and autre.client == res.client
                 and autre.response.src in res.resolvers
                 and autre.response.ts >= res.response.ts
-                and autre.t_first <= limite
                 for autre in resolutions if autre is not res)
             res.tcp_retry_ok = reponse_tcp or any(
                 len(t) > 3 and t[3] for t in candidats)
