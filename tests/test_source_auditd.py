@@ -334,3 +334,40 @@ class TestIntegrationCorrelate:
 
         events, _stats = auditd.parse(f)
         assert attribution_for(fv, _tl(events)) is None
+
+
+class TestJournalCentral:
+    """Un numero de serie appartient a une machine et a un demarrage."""
+
+    ADRESSE = "020001BBC0000214"      # 192.0.2.20:443
+
+    def _ecrit(self, tmp_path, *lignes):
+        f = tmp_path / "central.log"
+        f.write_text("\n".join(lignes) + "\n", encoding="utf-8")
+        return auditd.parse(f)[0]
+
+    @pytest.mark.parametrize("autre", ["node=B type=SOCKADDR msg=audit(110.0:7)",
+                                       "node=A type=SOCKADDR msg=audit(120.0:7)"])
+    def test_deux_appels_de_meme_numero_ne_font_pas_une_connexion(self, tmp_path, autre):
+        """Le process de A se voyait attribuer la connexion de B (ou celle
+        d'un autre demarrage de A)."""
+        assert self._ecrit(
+            tmp_path, 'node=A type=SYSCALL msg=audit(110.0:7): pid=17 exe="/bin/a"',
+            f"{autre}: saddr={self.ADRESSE}") == []
+
+    @pytest.mark.parametrize("ecrit", ["110.100:7", "110.100000:7", "110.1:007"])
+    def test_le_meme_identifiant_ecrit_autrement_reste_le_meme(self, tmp_path, ecrit):
+        """Un collecteur qui reecrit les nombres d'une des deux lignes."""
+        ev, = self._ecrit(
+            tmp_path, 'node=A type=SYSCALL msg=audit(110.100:7): pid=17 exe="/bin/a"',
+            f"node=A type=SOCKADDR msg=audit({ecrit}): saddr={self.ADRESSE}")
+        assert (ev.connection.pid, ev.connection.dst_port) == (17, 443)
+
+    def test_chacun_garde_son_process(self, tmp_path):
+        evs = self._ecrit(
+            tmp_path,
+            'node=A type=SYSCALL msg=audit(110.0:7): pid=17 exe="/bin/a"',
+            'node=B type=SYSCALL msg=audit(110.0:7): pid=18 exe="/bin/b"',
+            f"node=B type=SOCKADDR msg=audit(110.0:7): saddr={self.ADRESSE}",
+            "node=A type=SOCKADDR msg=audit(110.0:7): saddr=02000050C0000214")
+        assert {(e.connection.pid, e.connection.dst_port) for e in evs} == {(17, 80), (18, 443)}

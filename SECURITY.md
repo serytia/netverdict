@@ -29,7 +29,8 @@ Worth stating plainly, because the tool is fed packet captures:
     command lines.
 
   Do not use `--explain` on data you are not allowed to send to a third
-  party. Everything else works without it.
+  party. The model it calls requires Anthropic's 30-day data retention.
+  Everything else works without it.
 - **No telemetry, no auto-update, no phone-home.**
 
 ## Handling captures

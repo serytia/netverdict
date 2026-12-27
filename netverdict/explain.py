@@ -14,7 +14,13 @@ from __future__ import annotations
 
 from .i18n import DEFAULT_LANG, t
 
-MODEL = "claude-opus-5"
+MODEL = "claude-opus-5-6"
+# Pose plutot que laisse au defaut, qui change d'un modele a l'autre (`high`
+# sur Opus 5, `medium` sur 5.6) : il regle la reflexion, donc le cout.
+EFFORT = "medium"
+# La reflexion ne se coupe pas et compte dans cette limite avec la synthese.
+# Au-dela de 21 333, le SDK refuse une requete sans streaming.
+MAX_TOKENS = 16000
 
 # {langue} est remplace par le nom de la langue demandee (voir
 # i18n.py: explain.language_name). C'est la SEULE chose qui decide de la langue
@@ -66,22 +72,25 @@ def explain(report_json: str, lang: str = DEFAULT_LANG) -> str:
     except ImportError:
         raise ExplainUnavailable(t("explain.no_sdk", lang))
 
-    client = anthropic.Anthropic()  # cle via ANTHROPIC_API_KEY ou profil `ant auth login`
     try:
+        client = anthropic.Anthropic()  # cle via ANTHROPIC_API_KEY ou profil `ant auth login`
         # Fallback serveur actif par defaut : un rapport d'analyse reseau est
         # du contenu securite benin, mais les classificateurs peuvent
         # occasionnellement le prendre pour autre chose — le fallback re-sert
         # la requete sur un autre modele au lieu de la refuser.
         response = client.beta.messages.create(
             model=MODEL,
-            max_tokens=8000,
+            max_tokens=MAX_TOKENS,
             betas=["server-side-fallback-2026-07-01"],
             system=system_prompt(lang),
             messages=[{
                 "role": "user",
                 "content": t("explain.user_prompt", lang, report=report_json),
             }],
-            extra_body={"fallbacks": "default"},
+            # Par extra_body : un SDK ancien (`anthropic>=0.60`) ne connait
+            # aucun de ces deux parametres et leverait un TypeError.
+            extra_body={"fallbacks": "default",
+                        "output_config": {"effort": EFFORT}},
         )
     except anthropic.AuthenticationError:
         raise ExplainUnavailable(t("explain.no_credentials", lang))
@@ -90,8 +99,23 @@ def explain(report_json: str, lang: str = DEFAULT_LANG) -> str:
     except anthropic.APIStatusError as e:
         raise ExplainUnavailable(t("explain.api_error", lang,
                                    code=e.status_code, message=e.message))
+    except anthropic.AnthropicError as e:
+        # Profil expire, reponse illisible... : le rapport est deja rendu, une
+        # synthese en moins ne doit pas finir en trace.
+        raise ExplainUnavailable(str(e))
+    except TypeError as e:
+        # Sans aucun identifiant, le SDK ne leve pas une de ses erreurs mais
+        # un TypeError, au moment d'envoyer la requete.
+        if "authentication" not in str(e):
+            raise
+        raise ExplainUnavailable(t("explain.no_credentials", lang))
 
     if response.stop_reason == "refusal":
         raise ExplainUnavailable(t("explain.refusal", lang))
     parts = [b.text for b in response.content if b.type == "text"]
-    return "\n".join(parts).strip()
+    texte = "\n".join(parts).strip()
+    if not texte:
+        # La reflexion peut prendre toute la limite : sans ce message, le
+        # lecteur ne verrait qu'une ligne vide.
+        raise ExplainUnavailable(t("explain.empty", lang))
+    return texte

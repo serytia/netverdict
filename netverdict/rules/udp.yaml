@@ -43,7 +43,7 @@ rules:
         # (sinon un ICMP serait visible) » (revue du 15/08/2026).
         - "icmp_port_unreachable == true"
     evidence:
-      - "ICMP port-unreachable emis par {icmp_from} pour {client}:{cport} -> {server}:{sport}"
+      - "ICMP port-unreachable emis par {icmp_port_unreachable_from} pour {client}:{cport} -> {server}:{sport}"
       - "{pkts_c2s} datagramme(s) envoye(s), {pkts_s2c} recu(s)"
     remediation: |
       La machine {server} est joignable et son systeme a repondu lui-meme :
@@ -56,7 +56,7 @@ rules:
       - a-t-il change de port lors d'une mise a jour de configuration ?
     title_en: "Nothing is listening on this UDP port"
     evidence_en:
-      - "ICMP port-unreachable sent by {icmp_from} for {client}:{cport} -> {server}:{sport}"
+      - "ICMP port-unreachable sent by {icmp_port_unreachable_from} for {client}:{cport} -> {server}:{sport}"
       - "{pkts_c2s} datagram(s) sent, {pkts_s2c} received"
     remediation_en: |
       Host {server} is reachable and its own kernel answered: no process is
@@ -79,9 +79,9 @@ rules:
         # Voir udp-port-unreachable : un ICMP n'est jamais etouffe.
         - "icmp_admin_prohibited == true"
     evidence:
-      - "ICMP administratively-prohibited emis par {icmp_from} pour {client}:{cport} -> {server}:{sport}"
+      - "ICMP administratively-prohibited emis par {icmp_admin_prohibited_from} pour {client}:{cport} -> {server}:{sport}"
     remediation: |
-      L'equipement {icmp_from} refuse ce trafic par politique. Ce n'est ni le
+      L'equipement {icmp_admin_prohibited_from} refuse ce trafic par politique. Ce n'est ni le
       service ni le serveur : la regle de filtrage est sur CET equipement.
       Y chercher la regle qui matche {client} -> {server}:{sport}/udp, et
       verifier si le refus est voulu (durcissement recent ?) ou une regle trop
@@ -89,9 +89,9 @@ rules:
       nomme, la recherche est courte.
     title_en: "UDP traffic explicitly REFUSED by a device"
     evidence_en:
-      - "ICMP administratively-prohibited sent by {icmp_from} for {client}:{cport} -> {server}:{sport}"
+      - "ICMP administratively-prohibited sent by {icmp_admin_prohibited_from} for {client}:{cport} -> {server}:{sport}"
     remediation_en: |
-      Device {icmp_from} refuses this traffic by policy. This is neither the
+      Device {icmp_admin_prohibited_from} refuses this traffic by policy. This is neither the
       service nor the server: the filtering rule lives on THAT device. Find
       the rule matching {client} -> {server}:{sport}/udp there, and check
       whether the refusal is intended (recent hardening?) or a rule that is
@@ -109,10 +109,10 @@ rules:
         # Voir udp-port-unreachable : un ICMP n'est jamais etouffe.
         - "icmp_frag_needed == true"
     evidence:
-      - "ICMP fragmentation-needed emis par {icmp_from} pour {client}:{cport} -> {server}:{sport}"
+      - "ICMP fragmentation-needed emis par {icmp_frag_needed_from} pour {client}:{cport} -> {server}:{sport}"
       - "{bytes_c2s} octets envoyes par le client"
     remediation: |
-      Un equipement du chemin ({icmp_from}) ne peut pas transmettre des
+      Un equipement du chemin ({icmp_frag_needed_from}) ne peut pas transmettre des
       datagrammes de cette taille. En UDP il n'y a pas de MSS a negocier :
       c'est l'application qui choisit la taille, donc c'est elle qu'il faut
       regler - ou le MTU du chemin qu'il faut corriger.
@@ -121,10 +121,10 @@ rules:
       EDNS0 a 4096, VXLAN, RADIUS avec de gros attributs).
     title_en: "UDP datagram too large for the path (fragmentation needed)"
     evidence_en:
-      - "ICMP fragmentation-needed sent by {icmp_from} for {client}:{cport} -> {server}:{sport}"
+      - "ICMP fragmentation-needed sent by {icmp_frag_needed_from} for {client}:{cport} -> {server}:{sport}"
       - "{bytes_c2s} bytes sent by the client"
     remediation_en: |
-      A device on the path ({icmp_from}) cannot forward datagrams of this
+      A device on the path ({icmp_frag_needed_from}) cannot forward datagrams of this
       size. UDP has no MSS to negotiate: the application chooses the size, so
       that is what must be tuned - or the path MTU that must be fixed.
       Classic cases: a tunnel (VPN, GRE, PPPoE) reducing the MTU, and an

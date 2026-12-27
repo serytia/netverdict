@@ -30,6 +30,7 @@ LES DEUX PIEGES, ET COMMENT ILS SONT TRAITES
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -38,7 +39,7 @@ import dpkt
 
 from .flows import build_flows
 from .i18n import DEFAULT_LANG, t
-from .pcap import read_capture
+from .pcap import Capture, read_capture
 
 # Un segment est identifie par ce qui survit au transport de bout en bout :
 # le numero de sequence, la taille utile et les drapeaux de controle. Ni
@@ -107,18 +108,50 @@ class ComparaisonFlux:
 
 
 def _index_segments(flux) -> dict[tuple, list[float]]:
-    """{(sens, seq, taille, drapeaux) -> [horodatages]} pour un flux.
+    """{(sens, seq, taille, drapeaux, refus) -> [horodatages]} pour un flux.
 
     Une liste et non un instant : une retransmission produit la meme cle, et
     leur NOMBRE de chaque cote est justement l'information utile.
+
+    refus : l'acquittement d'un RST de numero 0, celui qui refuse un SYN. Ils
+    portent tous ce numero ; sans l'acquittement, le refus d'une tentative
+    passait pour celui d'une autre, et sa perte ne se voyait pas.
     """
     index: dict[tuple, list[float]] = {}
     for op in flux.pkts:
         p = op.pkt
         cle = ("c2s" if op.from_client else "s2c", p.seq, p.payload_len,
-               p.flags & _FLAGS_SIGNIFIANTS)
+               p.flags & _FLAGS_SIGNIFIANTS,
+               p.ack if p.flags & dpkt.tcp.TH_RST and p.seq == 0 else 0)
         index.setdefault(cle, []).append(p.ts)
     return index
+
+
+def _segments_aux_deux_points(par_a: list[dict], par_b: list[dict]) -> tuple[dict, dict]:
+    """Les segments d'un quadruplet en A et en B, toutes connexions confondues.
+
+    Un port client reutilise porte plusieurs connexions. N'en comparer qu'une
+    faisait dire « tout a ete retrouve » alors que le SYN d'une autre n'etait
+    jamais arrive. Leurs numeros de sequence suffisent a ne pas les melanger.
+
+    Une connexion vue d'un seul point est ecartee si ce point a RECU quelque
+    chose de l'autre cote : c'est passe, donc l'autre capture ne tournait pas
+    a ce moment-la. Un RST ne le prouve pas, un pare-feu entre les deux points
+    en emet aussi. Quand rien n'a ete recu, elle reste : elle s'est perdue.
+    """
+    fusions = []
+    for ici, en_face, recu in ((par_a, par_b, "s2c"), (par_b, par_a, "c2s")):
+        vus_en_face = set().union(*en_face)
+        fusion: dict[tuple, list[float]] = {}
+        for index in ici:
+            passee = any(sens == recu and not drapeaux & dpkt.tcp.TH_RST
+                         for sens, _, _, drapeaux, _ in index)
+            if passee and vus_en_face.isdisjoint(index):
+                continue
+            for cle, ts in index.items():
+                fusion.setdefault(cle, []).extend(ts)
+        fusions.append(fusion)
+    return fusions[0], fusions[1]
 
 
 def estimer_horloges(idx_a: dict[tuple, list[float]],
@@ -181,19 +214,46 @@ def estimer_horloges(idx_a: dict[tuple, list[float]],
     return (offset, latence_ms)
 
 
+def _horloges_du_port(par_a: list[dict], par_b: list[dict], idx_a: dict, idx_b: dict,
+                      ) -> tuple[Optional[float], Optional[float]]:
+    """estimer_horloges() sur la derniere connexion du port qui le permet.
+
+    Une seule, car les horloges derivent, ou sont remises a l'heure : l'aller
+    pris dans une connexion et le retour dans la suivante comptaient cet ecart
+    comme de la latence. La capture qui manque un SYN voit deux connexions en
+    une : on s'en tient d'abord a ce que l'autre range dans une seule."""
+    en_b = {cle: n for n, connexion in enumerate(par_b) for cle in connexion}
+    for connexion in reversed(par_a):
+        segments = {cle: idx_a[cle] for cle in connexion if cle in idx_a}
+        separes: dict[int, dict] = defaultdict(dict)
+        for cle, ts in segments.items():
+            separes[en_b.get(cle, -1)][cle] = ts
+        for essai in (*(separes[n] for n in sorted(separes, reverse=True)), segments):
+            estimation = estimer_horloges(essai, idx_b)
+            if estimation[0] is not None:
+                return estimation
+    return (None, None)
+
+
 def comparer(chemin_a: str | Path, chemin_b: str | Path,
              lang: str = DEFAULT_LANG) -> tuple[list[ComparaisonFlux], dict]:
+    """comparer_captures(), a partir des deux fichiers."""
+    return comparer_captures(read_capture(chemin_a, lang),
+                             read_capture(chemin_b, lang), lang)
+
+
+def comparer_captures(cap_a: Capture, cap_b: Capture, lang: str = DEFAULT_LANG,
+                      ) -> tuple[list[ComparaisonFlux], dict]:
     """Compare deux captures du meme trafic. A = point AMONT (cote client).
 
     Retourne (comparaisons, diagnostic) ou diagnostic porte ce qui concerne
     les fichiers eux-memes (flux communs, suspicion de NAT...).
     """
-    cap_a = read_capture(chemin_a, lang)
-    cap_b = read_capture(chemin_b, lang)
-    flux_a = {CleFlux(f.client, f.cport, f.server, f.sport): f
-              for f in build_flows(cap_a)}
-    flux_b = {CleFlux(f.client, f.cport, f.server, f.sport): f
-              for f in build_flows(cap_b)}
+    flux_a: dict[CleFlux, list] = defaultdict(list)
+    flux_b: dict[CleFlux, list] = defaultdict(list)
+    for flux, cap in ((flux_a, cap_a), (flux_b, cap_b)):
+        for f in build_flows(cap):
+            flux[CleFlux(f.client, f.cport, f.server, f.sport)].append(f)
 
     communs = sorted(set(flux_a) & set(flux_b), key=str)
     diagnostic = {
@@ -208,9 +268,10 @@ def comparer(chemin_a: str | Path, chemin_b: str | Path,
 
     resultats: list[ComparaisonFlux] = []
     for cle in communs:
-        idx_a = _index_segments(flux_a[cle])
-        idx_b = _index_segments(flux_b[cle])
-        offset, latence = estimer_horloges(idx_a, idx_b)
+        par_a, par_b = ([_index_segments(f) for f in flux[cle]]
+                        for flux in (flux_a, flux_b))
+        idx_a, idx_b = _segments_aux_deux_points(par_a, par_b)
+        offset, latence = _horloges_du_port(par_a, par_b, idx_a, idx_b)
 
         comp = ComparaisonFlux(cle=cle, offset_horloge_s=offset,
                                latence_reseau_ms=latence)

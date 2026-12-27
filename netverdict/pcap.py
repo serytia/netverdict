@@ -294,8 +294,8 @@ class Capture:
     icmp_events: list[IcmpEvent] = field(default_factory=list)
     dns_msgs: list["DnsMsg"] = field(default_factory=list)
     stats: ParseStats = field(default_factory=ParseStats)
-    # Horodatage du dernier paquet lu, TOUS protocoles confondus. Distinct de
-    # t_last, qui ne parle que du TCP : une resolution DNS restee sans reponse
+    # Horodatage du dernier paquet lu, TOUS protocoles confondus, et pas du
+    # dernier paquet TCP : une resolution DNS restee sans reponse
     # doit etre bornee par la fin REELLE de la capture, sinon on la declarerait
     # « sans reponse » alors que la capture s'est simplement arretee avant.
     t_last_seen: Optional[float] = None
@@ -307,14 +307,6 @@ class Capture:
     t_avant_dernier: Optional[float] = None
     # Minimum tous protocoles, y compris si les trames sont desordonnees.
     t_first_seen: Optional[float] = None
-
-    @property
-    def t_first(self) -> Optional[float]:
-        return self.tcp_packets[0].ts if self.tcp_packets else None
-
-    @property
-    def t_last(self) -> Optional[float]:
-        return self.tcp_packets[-1].ts if self.tcp_packets else None
 
     @property
     def t_fin_fiable(self) -> Optional[float]:
@@ -331,6 +323,16 @@ class Capture:
                 > HORODATAGE_ABERRANT_S):
             return self.t_avant_dernier
         return self.t_last_seen
+
+    @property
+    def t_fin_journaux(self) -> Optional[float]:
+        """Fin de capture pour les JOURNAUX : t_fin_fiable, ou le dernier
+        paquet TCP s'il est plus tardif. Seul apres une heure de silence, il
+        n'est pas aberrant pour autant : c'est la session muette qu'un pare-feu
+        a oubliee, et le changement qui l'explique le precede de peu."""
+        if self.tcp_packets:
+            return max(self.t_fin_fiable, self.tcp_packets[-1].ts)
+        return self.t_fin_fiable
 
 
 PCAP_MAGICS = {b"\xa1\xb2\xc3\xd4", b"\xd4\xc3\xb2\xa1",   # pcap classique (big/little)
@@ -581,11 +583,44 @@ def _parse_ws_option(tcp: dpkt.tcp.TCP) -> Optional[int]:
     return None
 
 
-def _extract_icmp_event(ts: float, ip, icmp_payload: bytes, icmp_type: int,
+def _fragment_non_premier(ip) -> bool:
+    """dpkt ne s'arrete aux fragments IPv6 que si l'en-tete de fragment suit
+    immediatement l'en-tete IPv6. Derriere un Hop-by-Hop ou un routage, il
+    decode les octets du milieu d'un datagramme comme un en-tete UDP ou TCP :
+    une conversation NTP qui n'existe pas sortait AMBIGU, code 1."""
+    if isinstance(ip, dpkt.ip.IP):
+        return ip.offset > 0
+    return any(isinstance(h, dpkt.ip6.IP6FragmentHeader) and h.frag_off > 0
+               for h in getattr(ip, "all_extension_headers", ()))
+
+
+def _paquet_cite(corps, v6: bool) -> bytes:
+    """Les octets du paquet fautif, tel que l'erreur ICMP le cite."""
+    if v6:
+        return bytes(corps)[4:]
+    if hasattr(corps, "data"):
+        return bytes(corps.data)
+    # dpkt n'a pas de classe pour TOUS les types d'erreur (le 12, parameter
+    # problem, notamment) : le corps reste alors en octets bruts - 4 octets
+    # d'en-tete propre au type (pointer + unused) puis le paquet fautif. Sans
+    # cette branche, un type 12 etait compte dans l'en-tete puis oublie :
+    # « 1 ICMP » en haut, « aucune erreur ICMP » deux lignes plus bas
+    # (backlog 0.8.1).
+    return bytes(corps)[4:] if corps else b""
+
+
+def _extract_icmp_event(ts: float, ip, corps, icmp_type: int,
                         icmp_code: int, v6: bool = False) -> Optional[IcmpEvent]:
     """Le payload d'un ICMP d'erreur = en-tete IP + >=8 octets du transport
     du paquet fautif. Assez pour retrouver (src, dst, sport, dport)."""
     try:
+        # SOUS le filet, comme le reste : dpkt reecrit le paquet cite pour en
+        # rendre les octets, et leve AttributeError sur un paquet IPv6 chiffre
+        # (ESP). Hors du filet, cette seule erreur faisait dire « capture
+        # corrompue » de tout le fichier, code 2. Un tunnel IPsec coupe suffit
+        # a la produire. Rien a rattacher de toute facon : sous ESP, les ports
+        # ne se voient pas.
+        icmp_payload = _paquet_cite(corps, v6)
         version = icmp_payload[0] >> 4
         if version == 4:
             orig = dpkt.ip.IP(icmp_payload)
@@ -596,7 +631,9 @@ def _extract_icmp_event(ts: float, ip, icmp_payload: bytes, icmp_type: int,
         # Le transport embarque est souvent tronque a 8 octets : dpkt peut ne
         # pas produire un objet TCP complet, on lit les ports a la main.
         transport = bytes(orig.data) if not isinstance(orig.data, bytes) else orig.data
-        if len(transport) < 4:
+        # La suite d'un datagramme fragmente n'a pas de ports : lus dans ses
+        # donnees, ils designeraient une autre conversation.
+        if len(transport) < 4 or _fragment_non_premier(orig):
             return None
         sport, dport = struct.unpack("!HH", transport[:4])
         # IPv4 porte le protocole dans `p`, IPv6 dans `nxt`. Une extension
@@ -645,11 +682,15 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
         reader = _open_reader(f, lang)
         longueur_d_origine = _lecteur_longueur_d_origine(f)
         st.linktype = getattr(reader, "datalink", lambda: -1)()
-        # Dernier datagramme UDP vu par quadruplet : (instant, empreinte).
         # Datagrammes UDP des 100 dernieres microsecondes, pour le filtre des
-        # doublons de capture : (heure, quadruplet, identifiant IP, longueur
-        # annoncee, octets captures).
+        # doublons de capture : [heure, cle, octets captures], dans l'ordre de
+        # lecture. La cle porte tout ce que deux copies ont en commun
+        # (quadruplet, identifiant IP, somme de controle, longueur annoncee),
+        # et `par_cle` y mene directement : se comparer a TOUS les recents
+        # prenait des minutes sur une capture qui date 300 000 datagrammes du
+        # meme instant.
         recents_udp: deque = deque()
+        par_cle: dict[tuple, deque] = {}
 
         for ts, buf in reader:
             st.total += 1
@@ -675,8 +716,8 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                 st.non_ip += 1
                 continue
 
-            # Fragment IPv4 non-premier : pas d'en-tete TCP dedans, on saute.
-            if isinstance(ip, dpkt.ip.IP) and ip.offset > 0:
+            # Fragment non-premier : pas d'en-tete de transport dedans, on saute.
+            if _fragment_non_premier(ip):
                 st.fragments_skipped += 1
                 continue
 
@@ -754,20 +795,7 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                 # affirmait deux lignes plus bas « aucune erreur ICMP »
                 # (revue du 16/08/2026).
                 if data.type in ICMP4_ERREURS:
-                    corps = data.data
-                    if hasattr(corps, "data"):
-                        fautif = bytes(corps.data)
-                    else:
-                        # dpkt n'a pas de classe pour TOUS les types d'erreur
-                        # (le 12, parameter problem, notamment) : le corps
-                        # reste alors en octets bruts - 4 octets d'en-tete
-                        # propre au type (pointer + unused) puis le paquet
-                        # fautif. Sans cette branche, un type 12 etait compte
-                        # dans l'en-tete puis oublie : « 1 ICMP » en haut,
-                        # « aucune erreur ICMP » deux lignes plus bas
-                        # (backlog 0.8.1).
-                        fautif = bytes(corps)[4:] if corps else b""
-                    ev = _extract_icmp_event(float(ts), ip, fautif,
+                    ev = _extract_icmp_event(float(ts), ip, data.data,
                                              data.type, data.code)
                     if ev:
                         cap.icmp_events.append(ev)
@@ -779,7 +807,7 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                 # fragmentation par les routeurs), 3 = time exceeded,
                 # 4 = parameter problem.
                 if data.type in ICMP6_ERREURS:
-                    ev = _extract_icmp_event(float(ts), ip, bytes(data.data)[4:],
+                    ev = _extract_icmp_event(float(ts), ip, data.data,
                                              data.type, data.code, v6=True)
                     if ev:
                         cap.icmp_events.append(ev)
@@ -833,33 +861,38 @@ def read_capture(path: str | Path, lang: str = DEFAULT_LANG) -> Capture:
                 # - une sous-interface VLAN montre la trame sans tag puis avec
                 #   tag : a `-s 96`, les deux copies sont coupees a quatre
                 #   octets d'ecart.
-                cle_dup = (bytes(ip.src), bytes(ip.dst), data.sport, data.dport)
-                ident = (getattr(ip, "id", None), data.sum)
+                cle_dup = (bytes(ip.src), bytes(ip.dst), data.sport, data.dport,
+                           getattr(ip, "id", None), data.sum, charge_len)
                 octets = bytes(data.data or b"")
                 t_dgram = float(ts)
                 if recents_udp and t_dgram < recents_udp[-1][0] - DUP_CAPTURE_WINDOW_S:
                     recents_udp.clear()   # capture non triee : on repart de la
+                    par_cle.clear()
                 while recents_udp and t_dgram - recents_udp[0][0] >= DUP_CAPTURE_WINDOW_S:
-                    recents_udp.popleft()
+                    # Le plus ancien de tous est aussi le plus ancien de sa cle.
+                    cle0 = recents_udp.popleft()[1]
+                    par_cle[cle0].popleft()
+                    if not par_cle[cle0]:
+                        del par_cle[cle0]
                 vu = None
-                for i, (t0, cle0, ident0, len0, octets0) in enumerate(recents_udp):
-                    if (cle0 == cle_dup and ident0 == ident and len0 == charge_len
-                            and abs(t_dgram - t0) < DUP_CAPTURE_WINDOW_S):
-                        commun = min(len(octets0), len(octets))
-                        if octets0[:commun] == octets[:commun]:
-                            vu = i
+                for recent in par_cle.get(cle_dup, ()):
+                    if abs(t_dgram - recent[0]) < DUP_CAPTURE_WINDOW_S:
+                        commun = min(len(recent[2]), len(octets))
+                        if recent[2][:commun] == octets[:commun]:
+                            vu = recent
                             break
                 if vu is not None:
                     # La copie en montre plus que la premiere vue (elle est
                     # coupee quatre octets plus loin) : on garde ses octets.
                     # Un autre datagramme, identique sur la seule partie
                     # courte, ne passera plus pour une troisieme copie.
-                    t0, cle0, ident0, len0, octets0 = recents_udp[vu]
-                    if len(octets) > len(octets0):
-                        recents_udp[vu] = (t0, cle0, ident0, len0, octets)
+                    if len(octets) > len(vu[2]):
+                        vu[2] = octets
                     st.udp_dup_capture += 1
                     continue
-                recents_udp.append((t_dgram, cle_dup, ident, charge_len, octets))
+                recent = [t_dgram, cle_dup, octets]
+                recents_udp.append(recent)
+                par_cle.setdefault(cle_dup, deque()).append(recent)
                 cap.udp_packets.append(UdpPkt(
                     ts=float(ts), src=_ip_str(ip.src), dst=_ip_str(ip.dst),
                     sport=data.sport, dport=data.dport,

@@ -16,6 +16,7 @@ qui mesure ne conclut jamais.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from statistics import median
@@ -40,7 +41,8 @@ class BurstEvent(TimelineEvent):
     savent rien la traitent comme un evenement normal ; ceux qui veulent le
     detail testent `isinstance`.
 
-    end             : fin du dernier seau (epoch, UTC), donc `end - ts` = duree.
+    ts              : date de la premiere ligne de la rafale.
+    end             : fin de la seconde ou tombe la derniere, `end - ts` = duree.
     lines           : nombre de lignes de la rafale.
     peak_per_min    : le seau le plus haut, ramene a la minute.
     baseline_per_min: le rythme habituel du couple (host, ident), a la minute.
@@ -98,6 +100,54 @@ def _baseline(counts: list[int]) -> float:
     return float(median(sorted(counts)[:-2]))
 
 
+def _d_un_trait(voisines: Iterable[TimelineEvent], heure: float,
+                silence: float) -> list[TimelineEvent]:
+    """Les lignes voisines, en s'eloignant de `heure`, jusqu'au premier long
+    silence."""
+    suite: list[TimelineEvent] = []
+    for e in voisines:
+        if abs(e.ts - heure) > silence:
+            break
+        suite.append(e)
+        heure = e.ts
+    return suite
+
+
+def _lignes_de_la_rafale(avant: list[TimelineEvent], chauds: list[list[TimelineEvent]],
+                         apres: list[TimelineEvent], seuil: float,
+                         bucket_s: int) -> list[TimelineEvent]:
+    """Les lignes d'une suite de seaux chauds, sans le bruit de fond autour.
+
+    Un seau commence a la minute ronde, une rafale non : la dater de son seau
+    faisait dire « commencee pendant le scan » d'une rafale venue 41 s apres.
+    Elle commence a la ligne ou le compte a pris le plus de retard sur le
+    rythme du seuil, et finit a celle ou il a pris le plus d'avance. On regarde
+    un seau de plus de chaque cote, reste froid : elle a pu y commencer. Pas
+    au-dela d'un silence d'un demi-seau : ce serait une autre rafale.
+    """
+    avant = _d_un_trait(reversed(avant), chauds[0][0].ts, bucket_s / 2)[::-1]
+    apres = _d_un_trait(apres, chauds[-1][-1].ts, bucket_s / 2)
+    lignes = [*avant, *(e for seau in chauds for e in seau), *apres]
+    heures = [e.ts for e in lignes]
+
+    def avance(i: int) -> float:
+        return i - heures[i] * seuil / bucket_s
+
+    # Coupe la ou il resterait trop peu de lignes pour faire une rafale, un
+    # seau n'est pas coupe : ses lignes n'en font une qu'ensemble.
+    fin_des_chauds = len(lignes) - len(apres)
+    debut = min(range(len(avant) + len(chauds[0])), key=avance)
+    if fin_des_chauds - debut < seuil:
+        debut = len(avant)
+    fin = max(range(fin_des_chauds - len(chauds[-1]), len(lignes)), key=avance) + 1
+    if fin - debut < seuil:
+        fin = fin_des_chauds
+    # Le syslog date a la seconde, et une rafale ne remplit pas sa premiere ni
+    # sa derniere : leurs quelques lignes en sont.
+    return lignes[bisect_left(heures, heures[debut] - 1.0):
+                  bisect_right(heures, heures[fin - 1] + 1.0)]
+
+
 def detect_bursts(events: Iterable[TimelineEvent], bucket_s: int = 60,
                   min_lines: int = 200, ratio: int = 20) -> list[TimelineEvent]:
     """Repere les rafales dans une liste d'evenements deja normalises.
@@ -129,6 +179,7 @@ def detect_bursts(events: Iterable[TimelineEvent], bucket_s: int = 60,
 
     rafales: list[TimelineEvent] = []
     for (host, ident), evs in groupes.items():
+        evs.sort(key=lambda e: e.ts)
         seaux: dict[int, list[TimelineEvent]] = defaultdict(list)
         for e in evs:
             seaux[_bucket_of(e.ts, bucket_s)].append(e)
@@ -140,9 +191,16 @@ def detect_bursts(events: Iterable[TimelineEvent], bucket_s: int = 60,
         # Facteur de mise a la minute : les seuils se raisonnent en
         # lignes/minute quelle que soit la taille du seau choisie.
         par_min = 60.0 / bucket_s
+        fini = float("-inf")
         for run in _runs(chauds, bucket_s):
-            lignes = [e for b in run for e in seaux[b]]
-            debut, fin = run[0], run[-1] + bucket_s
+            # `fini` : deux rafales ne se partagent pas les lignes du seau
+            # qui les separe.
+            lignes = _lignes_de_la_rafale(
+                [e for e in seaux.get(run[0] - bucket_s, ()) if e.ts > fini],
+                [seaux[b] for b in run], seaux.get(run[-1] + bucket_s, []),
+                seuil, bucket_s)
+            debut, fini = lignes[0].ts, lignes[-1].ts
+            fin = fini + 1.0      # le syslog date a la seconde
             pic = round(max(len(seaux[b]) for b in run) * par_min)
             base_min = round(base * par_min)
             # Le message le plus frequent DE LA RAFALE, pas du groupe entier :

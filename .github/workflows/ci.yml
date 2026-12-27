@@ -70,8 +70,17 @@ jobs:
   extras:
     # Les extras optionnels ne sont exerces nulle part : la branche
     # « python-evtx present » du parseur EVTX n'a aucune couverture sans ce job.
-    name: extras (evtx)
-    runs-on: ubuntu-latest
+    #
+    # Windows aussi, et c'est LA que l'essai compte : la machine y exporte son
+    # propre journal, que netverdict relit. Aucun essai ne passait par de vrais
+    # octets de Windows, et `--events journal.evtx` a rendu zero evenement
+    # pendant des mois sans que rien ne tombe (27/12/2026).
+    name: extras (evtx, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6

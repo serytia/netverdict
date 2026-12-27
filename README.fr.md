@@ -102,8 +102,11 @@ Voici un export `changements.jsonl` de deux lignes.
 {"ts":"2026-12-06T08:31:00Z","message":"Spouleur redemarre","host":"pc-17","category":"service","severity":1}
 ```
 
-La fenetre commence 15 minutes avant le premier paquet TCP et se termine au
-dernier paquet TCP. Sans paquet TCP, toutes les dates importees sont conservees.
+La fenetre commence 15 minutes avant le premier paquet de la capture et se
+termine au dernier, quel que soit leur protocole. Un dernier paquet qui ne se
+lit pas comme du TCP, seul a plus d'une heure de tous les autres, ne compte
+pas : c'est en general une date fausse. Sans paquet TCP, toutes les dates
+importees sont conservees.
 Pour chaque evenement ou suspect importe, `source` nomme le producteur et
 `source_file` designe le fichier dans les compteurs, par exemple
 `changes:changements.jsonl`. En cas de collision, les fichiers suivants
@@ -245,6 +248,12 @@ noms DNS resolus, et — quand des sources hote sont fournies — noms de proces
 noms d'utilisateurs, ainsi que **le corps de chaque ligne de journal** passee
 par `--events` / `--syslog` / `--audit` / `--changes`. Voir
 [SECURITY.md](https://github.com/serytia/netverdict/blob/main/SECURITY.md).
+Le modele appele, Claude Opus 5.6, exige la conservation des donnees pendant
+30 jours chez Anthropic. Une organisation sans conservation (« zero data
+retention ») recoit une erreur d'API a la place de la synthese, sauf accord
+d'Anthropic pour ce modele ; le rapport, lui, ne change pas.
+Avec `--json`, la synthese sort sur la sortie d'erreur : la sortie standard
+ne porte que le JSON.
 
 ## DNS : le temps que le TCP ne peut pas montrer
 
@@ -346,7 +355,7 @@ un avec les extras installes, un sur le paquet construit.
 
 ## Statut de validation
 
-- **Valide** : 932 tests automatises, verts sur Linux, Windows et macOS
+- **Valide** : plus de 1 100 tests automatises, verts sur Linux, Windows et macOS
   (Python 3.11 a 3.13) et sous fuseau decale ; selon la plateforme et les
   extras installes, quelques-uns sont ignores.
 - **Valide au kernel** : 8 scenarios de panne reproduits par un vrai noyau
@@ -397,7 +406,10 @@ imagine ; l'execution reelle decrit celui qui existe.
   appariees par leur identifiant de transaction, et le verdict affiche le
   debut du nom suivi de `...` ; quand la coupe ne prend que le type, il
   s'affiche `?`. L'identifiant et le code de reponse (RCODE) vivent dans
-  les 12 premiers octets du message. Ce que la coupe fausse, c'est
+  les 12 premiers octets du message ; le complement d'un code etendu
+  (BADVERS, BADCOOKIE) est dans l'enregistrement OPT, qui n'est pas lu dans
+  une reponse coupee : BADVERS se lit alors NOERROR. Ce que la
+  coupe fausse, c'est
   surtout le regroupement des questions en resolutions et le rattachement
   des reponses : sans le nom entier ou sans le type, deux questions
   differentes peuvent se lire comme une seule reemise, une reemission
@@ -559,7 +571,10 @@ imagine ; l'execution reelle decrit celui qui existe.
   materiel (TSO, GSO, GRO) peut couper les memes octets differemment a
   chaque point de capture, et `compare` annonce alors une perte qui n'a pas
   eu lieu. Desactiver ce decoupage sur les interfaces de capture, ou prendre
-  un verdict RESEAU de `compare` comme une piste a confirmer.
+  un verdict RESEAU de `compare` comme une piste a confirmer. Il en va de meme
+  quand les deux captures ne couvrent pas la meme duree : ce qu'une connexion
+  a echange avant le debut de la seconde, ou apres sa fin, peut etre compte
+  comme perdu.
 - Les doublons de capture (la meme trame vue deux fois par
   `tcpdump -i any` sur un hote a pont ou a sous-interface VLAN) sont ecartes
   quand deux paquets sont identiques dans tout ce qui en a ete lu, a moins de
@@ -702,11 +717,6 @@ imagine ; l'execution reelle decrit celui qui existe.
   (`Europe/Paris`), qui gere l'heure d'ete. Sur une heure ambigue (celle qui
   existe deux fois lors du retour a l'heure d'hiver), la premiere occurrence
   est retenue.
-- **Changements et transactions DNS ou UDP.** La fenetre des changements
-  reste bornee par les paquets TCP de la capture (15 min avant le premier,
-  jusqu'au dernier). Dans une capture qui melange TCP et DNS ou UDP, un
-  changement hors de cette fenetre n'est pas rattache, meme s'il precede une
-  transaction DNS ou UDP.
 - **Strategie appliquee avec retard.** Un suspect est cherche jusqu'a 300 s
   avant le debut d'une transaction. Une strategie Intune modifiee plus tot
   n'est pas rattachee, meme si le poste ne l'a appliquee qu'ensuite.

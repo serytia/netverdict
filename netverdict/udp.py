@@ -211,7 +211,13 @@ class UdpSignals:
     icmp_port_unreachable: bool = False
     icmp_admin_prohibited: bool = False
     icmp_frag_needed: bool = False
+    # Emetteur de la premiere erreur, puis celui de chaque nature : plusieurs
+    # regles peuvent sortir ensemble, et chaque preuve doit nommer la bonne
+    # machine.
     icmp_from: str = ""
+    icmp_port_unreachable_from: str = ""
+    icmp_admin_prohibited_from: str = ""
+    icmp_frag_needed_from: str = ""
     icmp_count: int = 0
     # Une erreur ICMP recue mais qu'aucune des trois categories ci-dessus ne
     # couvre (host-unreachable, network-unreachable, TTL exceeded, un code
@@ -269,17 +275,24 @@ def compute_udp_signals(conv: UdpConversation,
     #   - sur la REPONSE (serveur -> client) : elle parle du chemin retour ou
     #     du client. Accuser le serveur de « ne rien ecouter » sur cette base
     #     designerait la machine qui a justement repondu.
-    sur_la_question = [e for e in conv.icmp
-                       if (e.orig_src, e.orig_sport) == (conv.client, conv.cport)]
-    sur_la_reponse = [e for e in conv.icmp if e not in sur_la_question]
-    ic_unreach = any(e.is_port_unreachable for e in sur_la_question)
-    ic_admin = any(e.is_admin_prohibited for e in sur_la_question)
-    ic_frag = any(e.is_frag_needed for e in sur_la_question)
-    emetteur = next((e.icmp_src for e in sur_la_question), "")
-    autres = [e for e in sur_la_question
-              if not (e.is_port_unreachable or e.is_admin_prohibited
-                      or e.is_frag_needed)]
-    label_autre = autres[0].label if autres else ""
+    #
+    # Premiere erreur de chaque nature, et non premiere erreur tout court : un
+    # TTL expire en route, puis « port ferme » venu du serveur, faisait accuser
+    # le routeur d'avoir ferme le port.
+    premiere = ferme = refus = taille = autre = retour = None
+    for e in conv.icmp:
+        if (e.orig_src, e.orig_sport) != (conv.client, conv.cport):
+            retour = retour or e
+            continue
+        premiere = premiere or e
+        if e.is_port_unreachable:
+            ferme = ferme or e
+        elif e.is_admin_prohibited:
+            refus = refus or e
+        elif e.is_frag_needed:
+            taille = taille or e
+        else:
+            autre = autre or e
     service = ATTENDENT_UNE_REPONSE.get(conv.sport, "")
     return UdpSignals(
         client=conv.client, server=conv.server,
@@ -290,16 +303,19 @@ def compute_udp_signals(conv: UdpConversation,
         bytes_c2s=sum(p[2] for p in c2s), bytes_s2c=sum(p[2] for p in s2c),
         answered=repondu,
         first_response_ms=premiere_reponse,
-        icmp_port_unreachable=ic_unreach,
-        icmp_admin_prohibited=ic_admin,
-        icmp_frag_needed=ic_frag,
-        icmp_from=emetteur,
+        icmp_port_unreachable=ferme is not None,
+        icmp_admin_prohibited=refus is not None,
+        icmp_frag_needed=taille is not None,
+        icmp_from=premiere.icmp_src if premiere else "",
+        icmp_port_unreachable_from=ferme.icmp_src if ferme else "",
+        icmp_admin_prohibited_from=refus.icmp_src if refus else "",
+        icmp_frag_needed_from=taille.icmp_src if taille else "",
         icmp_count=len(conv.icmp),
-        icmp_other=bool(autres),
-        icmp_other_label=label_autre,
-        icmp_retour=bool(sur_la_reponse),
-        icmp_retour_label=sur_la_reponse[0].label if sur_la_reponse else "",
-        icmp_retour_from=sur_la_reponse[0].icmp_src if sur_la_reponse else "",
+        icmp_other=autre is not None,
+        icmp_other_label=autre.label if autre else "",
+        icmp_retour=retour is not None,
+        icmp_retour_label=retour.label if retour else "",
+        icmp_retour_from=retour.icmp_src if retour else "",
         expects_reply=bool(service),
         service_hint=service,
         dns_handled=dns_handled,

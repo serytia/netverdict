@@ -1,5 +1,7 @@
 """Unitaires du contrat timeline : fenetrage, changements, validation."""
 
+from pathlib import Path
+
 import pytest
 
 from netverdict.timeline import SourceStats, Timeline, TimelineEvent
@@ -52,3 +54,37 @@ def test_add_source_merges_and_sorts():
     tl.add_source("b", [_ev(1.0), _ev(9.0)], SourceStats())
     assert [e.ts for e in tl.events] == [1.0, 5.0, 9.0]
     assert set(tl.stats) == {"a", "b"}
+
+
+def test_le_nom_d_un_fichier_ne_pilote_pas_le_terminal():
+    """Seul celui de --changes etait nettoye. Le nom d'un journal vient du
+    bundle analyse : une sequence de terminal y tient aussi bien."""
+    tl = Timeline()
+    for nom in ("syslog:a\x1b]0;x\x07.log", "syslog:a.]0;x..log", "events:\u202egnp.xml"):
+        tl.add_source(nom, [_ev(1.0)], SourceStats())
+    assert list(tl.stats) == ["syslog:a.]0;x..log", "syslog:a.]0;x..log#2", "events:.gnp.xml"]
+    # Seul --changes rattache ses evenements a leur fichier.
+    assert {e.source_file for e in tl.events} == {None}
+
+
+@pytest.mark.parametrize("commande", [
+    ["analyze", "ABSENT"], ["compare", "CAPTURE", "ABSENT"], ["rules", "--rules", "ABSENT"],
+    *(["analyze", "CAPTURE", option, "ABSENT"]
+      for option in ("--events", "--syslog", "--audit", "--changes", "--snapshot", "--rules"))])
+def test_un_fichier_absent_ne_pilote_pas_le_terminal_non_plus(commande, tmp_path, capsys):
+    from netverdict.cli import main
+    noms = {"CAPTURE": str(Path(__file__).parent / "fixtures" / "slow_app.pcap"),
+            "ABSENT": str(tmp_path / "a\x1b[2Jb")}
+    assert main([noms.get(mot, mot) for mot in commande]) == 2
+    out, err = capsys.readouterr()
+    assert out == "" and "a.[2Jb" in err and "\x1b" not in err
+    assert len(err.splitlines()) == 1
+
+
+def test_un_fichier_en_trop_non_plus(capsys):
+    """`netverdict analyze *.pcap` : le shell donne tous les noms du dossier."""
+    from netverdict.cli import main
+    with pytest.raises(SystemExit) as e:
+        main(["analyze", "a.pcap", "b\x1b[2J.pcap"])
+    err = capsys.readouterr().err
+    assert e.value.code == 2 and "b.[2J.pcap" in err and "\x1b" not in err

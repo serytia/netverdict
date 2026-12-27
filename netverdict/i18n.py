@@ -588,6 +588,18 @@ STRINGS: dict[str, dict[str, str]] = {
         "fr": "Fichier introuvable : {path}",
         "en": "File not found: {path}",
     },
+    "err.too_small": {
+        "fr": "{n} est trop petit (minimum {minimum})",
+        "en": "{n} is too small (minimum {minimum})",
+    },
+    "err.stopped": {
+        "fr": "Arret : {e}",
+        "en": "Stopped: {e}",
+    },
+    "err.snapshot_value": {
+        "fr": "valeur inattendue pour {champ} : {valeur}",
+        "en": "unexpected value for {champ}: {valeur}",
+    },
     "err.syslog_tz_needs_syslog": {
         "fr": "--syslog-tz n'a d'effet qu'avec --syslog (aucun fichier syslog "
               "fourni)",
@@ -896,6 +908,12 @@ STRINGS: dict[str, dict[str, str]] = {
               "verdicts et remediations du rapport restent valables tels quels.",
         "en": "The request was declined by the model's safeguards. The "
               "verdicts and fixes in the report remain valid as they are.",
+    },
+    "explain.empty": {
+        "fr": "Le modele n'a rendu aucun texte. Les verdicts et remediations "
+              "du rapport restent valables tels quels.",
+        "en": "The model returned no text. The verdicts and fixes in the "
+              "report remain valid as they are.",
     },
     "explain.user_prompt": {
         "fr": "Rapport netverdict a expliquer :\n\n{report}",

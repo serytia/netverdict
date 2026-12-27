@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import os
 import platform
 import subprocess
 import sys
@@ -12,8 +14,58 @@ from . import __version__
 from .i18n import LANGS, resolve_lang, t
 
 
+def _propre(message: str) -> str:
+    """Un message d'erreur cite un nom de fichier, parfois choisi par un tiers :
+    une sequence de terminal n'y passe pas plus que dans le rapport."""
+    from .timeline import clean_changes_text
+    return clean_changes_text(message)
+
+
+def _erreur(message: str) -> None:
+    print(_propre(message), file=sys.stderr)
+
+
+class _Arguments(argparse.ArgumentParser):
+    """argparse recopie tel quel l'argument en trop : un nom de fichier, quand
+    le shell a developpe un `*`."""
+
+    def error(self, message: str):
+        super().error(_propre(message))
+
+
+def _lire_capture(chemin: str, lang: str, *, nomme: bool = False):
+    """La capture, ou None quand elle ne se lit pas : la raison est alors dite
+    sur la sortie d'erreur, et la commande rend 2. Un seul chemin pour analyze
+    et compare : le second n'avait pas les deux derniers filets, et une capture
+    coupee y sortait en trace avec le code 1, celui d'un verdict.
+
+    `nomme` : dire de quel fichier on parle quand la commande en lit deux."""
+    from .pcap import read_capture
+    try:
+        return read_capture(chemin, lang)
+    except FileNotFoundError:
+        message = t("err.file_not_found", lang, path=chemin)
+    except ValueError as e:
+        message = f"{chemin}: {e}" if nomme else f"{e}"
+    except OSError as e:
+        # Repertoire passe a la place d'un fichier, droits insuffisants,
+        # peripherique disparu... Sans cette branche : traceback nu et code
+        # retour 1, c'est-a-dire le code de « des verdicts ont ete trouves ».
+        message = t("err.capture_unreadable", lang, path=chemin, e=e)
+    except Exception as e:
+        # Filet volontairement large, et uniquement ICI : une capture peut
+        # etre coupee en plein bloc (transfert interrompu, disque plein), et
+        # dpkt leve alors NeedData depuis les entrailles du lecteur. Le
+        # contrat publie est « 2 = erreur » : un pcap illisible ne doit jamais
+        # ressortir avec le code d'un verdict (revue du 16/08/2026).
+        message = t("err.capture_corrupt", lang, path=chemin,
+                    e=type(e).__name__)
+    _erreur(message)
+    return None
+
+
 def cmd_analyze(args: argparse.Namespace) -> int:
-    from .pcap import MAX_TCP_PAYLOAD_KEPT, read_capture
+    from .pcap import MAX_TCP_PAYLOAD_KEPT
     from .flows import build_flows
     from .signals import compute_signals
     from .rules.engine import (load_rules, load_dns_rules, load_udp_rules,
@@ -21,7 +73,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     from .report import capture_clock_mismatch, render_console, to_json
     from .dns import (MDNS_PORT, build_resolutions, compute_dns_signals,
                       link_flows, messages_tcp_non_lus, parse_dns_over_tcp,
-                      reassemble_stream)
+                      reassemble_stream, sequences_relatives)
     from .udp import build_udp_conversations, compute_udp_signals
     from .hostsnap import HostSnapshot
 
@@ -34,37 +86,15 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         dns_rules = load_dns_rules(args.rules)
         udp_rules = load_udp_rules(args.rules)
     except RuleError as e:
-        print(t("err.rules", lang, e=e), file=sys.stderr)
+        _erreur(t("err.rules", lang, e=e))
         return 2
 
-    try:
-        cap = read_capture(args.capture, lang)
-    except FileNotFoundError:
-        print(t("err.file_not_found", lang, path=args.capture), file=sys.stderr)
-        return 2
-    except ValueError as e:
-        print(f"{e}", file=sys.stderr)
-        return 2
-    except OSError as e:
-        # Repertoire passe a la place d'un fichier, droits insuffisants,
-        # peripherique disparu... Sans cette branche : traceback nu et code
-        # retour 1, c'est-a-dire le code de « des verdicts ont ete trouves ».
-        print(t("err.capture_unreadable", lang, path=args.capture, e=e),
-              file=sys.stderr)
-        return 2
-    except Exception as e:
-        # Filet volontairement large, et uniquement ICI : une capture peut
-        # etre coupee en plein bloc (transfert interrompu, disque plein), et
-        # dpkt leve alors NeedData depuis les entrailles du lecteur. Le
-        # contrat publie est « 2 = erreur » : un pcap illisible ne doit jamais
-        # ressortir avec le code d'un verdict (revue du 16/08/2026).
-        print(t("err.capture_corrupt", lang, path=args.capture,
-                e=type(e).__name__), file=sys.stderr)
+    cap = _lire_capture(args.capture, lang)
+    if cap is None:
         return 2
 
     flows = build_flows(cap)
     signals = [compute_signals(fl, cap.t_fin_fiable) for fl in flows]
-    verdicts = evaluate(signals, rules, lang)
 
     # Etage DNS. Les flux TCP vers le port 53 sont passes au constructeur de
     # resolutions : ils repondent a la question « le client a-t-il rejoue sa
@@ -86,31 +116,30 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     for fl in flows:
         if fl.sport != 53:
             continue
-        # L'estimation de charge tiree du record est reservee a l'alerte.
-        # La lecture DNS ci-dessous continue a utiliser la charge capturee.
-        if any(messages_tcp_non_lus(
-                [(op.pkt.seq,
-                  op.pkt.payload_len if op.pkt.payload_len_trame is None
-                  else op.pkt.payload_len_trame,
-                  op.pkt.payload)
-                 for op in fl.pkts if op.from_client is du_client],
-                MAX_TCP_PAYLOAD_KEPT) for du_client in (True, False)):
-            dns_tcp_coupees += 1
+        coupee = False
         for du_client in (True, False):
-            segments = [op.pkt for op in fl.pkts
-                        if op.from_client is du_client and op.pkt.payload]
+            paquets = [op.pkt for op in fl.pkts if op.from_client is du_client]
+            sens = list(zip(sequences_relatives(p.seq for p in paquets), paquets))
+            # L'estimation de charge tiree du record est reservee a l'alerte.
+            # La lecture DNS ci-dessous continue a utiliser la charge capturee.
+            coupee |= messages_tcp_non_lus(
+                [(seq, p.payload_len if p.payload_len_trame is None
+                  else p.payload_len_trame, p.payload) for seq, p in sens],
+                MAX_TCP_PAYLOAD_KEPT)
+            segments = [(seq, p) for seq, p in sens if p.payload]
             if not segments:
                 continue
-            premier = segments[0]
-            flux, complet = reassemble_stream((p.seq, p.payload) for p in segments)
+            seq_premier, premier = segments[0]
+            flux, complet = reassemble_stream((seq, p.payload) for seq, p in segments)
             # Le flux reassemble commence a la sequence minimale, meme si elle arrive plus tard.
-            tcp_ts_inherited = premier.seq != min(p.seq for p in segments)
+            tcp_ts_inherited = seq_premier != min(seq for seq, _ in segments)
             src, dst = ((fl.client, fl.server) if du_client
                         else (fl.server, fl.client))
             sp, dp = ((fl.cport, fl.sport) if du_client
                       else (fl.sport, fl.cport))
             msgs.extend(parse_dns_over_tcp(premier.ts, src, dst, sp, dp, flux, complet,
                                            tcp_ts_inherited=tcp_ts_inherited))
+        dns_tcp_coupees += coupee
     # `orphelines` recueille les messages DNS lus mais rattachables a aucune
     # resolution. Les ignorer en silence faisait affirmer « le serveur ne
     # repond pas » alors que sa reponse etait dans la capture.
@@ -121,9 +150,6 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     # l'aberration sans que l'etage DNS en tienne compte (backlog 0.8.1).
     resolutions = build_resolutions(msgs, cap.t_fin_fiable, tcp53,
                                     orphelines=dns_orphelines)
-    dns_verdicts = evaluate_dns(
-        [compute_dns_signals(r, cap.t_fin_fiable) for r in resolutions],
-        dns_rules, lang, last_attempts=(r.t_last_attempt for r in resolutions))
     dns_links = link_flows(
         resolutions,
         [(i, s.server, s.t_first, s.client) for i, s in enumerate(signals)])
@@ -155,12 +181,24 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                        for a in r.attempts
                        for srv in r.resolvers
                        for port in (53, MDNS_PORT)}
-    udp_verdicts = evaluate_udp(
-        [compute_udp_signals(
-            c, dns_handled=(c.client, c.server, c.sport, c.cport)
-                          in couvert_par_dns)
-         for c in conversations],
-        udp_rules, lang)
+    # Les trois etages ensemble, sous le meme filet : une regle est eprouvee au
+    # chargement, mais si elle casse malgre tout ici, c'est une erreur (2) et
+    # non une trace avec le code d'un verdict.
+    try:
+        verdicts = evaluate(signals, rules, lang)
+        dns_verdicts = evaluate_dns(
+            [compute_dns_signals(r, cap.t_fin_fiable) for r in resolutions],
+            dns_rules, lang,
+            last_attempts=(r.t_last_attempt for r in resolutions))
+        udp_verdicts = evaluate_udp(
+            [compute_udp_signals(
+                c, dns_handled=(c.client, c.server, c.sport, c.cport)
+                              in couvert_par_dns)
+             for c in conversations],
+            udp_rules, lang)
+    except RuleError as e:
+        _erreur(t("err.rules", lang, e=e))
+        return 2
 
     snapshot = None
     if args.snapshot:
@@ -169,9 +207,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         # et `--json` ecrivait un fichier de ZERO octet : un script appelant ne
         # pouvait pas distinguer « rapport perdu » de « verdicts trouves ».
         try:
-            snapshot = HostSnapshot.load(args.snapshot)
+            snapshot = HostSnapshot.load(args.snapshot, lang)
         except (ValueError, OSError) as e:
-            print(f"--snapshot {args.snapshot}: {e}", file=sys.stderr)
+            _erreur(f"--snapshot {args.snapshot}: {e}")
             return 2
 
     # Fuseau valide AVANT toute lecture : une faute de frappe doit se dire
@@ -187,7 +225,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         try:
             syslog_tz = parse_tz(args.syslog_tz, lang)
         except ValueError as e:
-            print(f"--syslog-tz: {e}", file=sys.stderr)
+            _erreur(f"--syslog-tz: {e}")
             return 2
 
     timeline = None
@@ -203,7 +241,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             try:
                 evs, st = evtx.parse(path, lang)
             except (ValueError, OSError) as e:
-                print(f"--events {path}: {e}", file=sys.stderr)
+                _erreur(f"--events {path}: {e}")
                 return 2
             timeline.add_source(f"events:{Path(path).name}", evs, st)
         # Ancre de datation RFC3164 = la capture, pas l'horloge du poste :
@@ -211,11 +249,13 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         # sinon date de l'annee courante et sortirait de la fenetre.
         syslog_anchor = None
         # `is not None` et non la veracite : l'epoch 0 est une VALEUR (pcap
-        # synthetique ou anonymise), pas une absence. Un `if cap.t_last:`
+        # synthetique ou anonymise), pas une absence. Un simple `if`
         # retombait alors sur l'horloge du POSTE pour dater les lignes RFC3164,
         # sans le moindre signal — meme panne muette que celle corrigee dans
         # correlate.py, et elle deplace les evenements de plusieurs decennies.
-        if cap.t_last is not None:
+        # Tous protocoles : une capture DNS ou UDP seule a une date, elle aussi.
+        fin_capture = cap.t_fin_journaux
+        if fin_capture is not None:
             from datetime import datetime as _dt, timezone as _tz
             try:
                 # Ancre AWARE en UTC, jamais naive locale : sous Windows
@@ -227,7 +267,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 # le rapport affirmait « aucun changement detecte ». Avec un
                 # fuseau explicite, fromtimestamp n'appelle jamais localtime
                 # et le calcul est de l'arithmetique pure (audit du 26/07).
-                syslog_anchor = _dt.fromtimestamp(cap.t_last, _tz.utc)
+                syslog_anchor = _dt.fromtimestamp(fin_capture, _tz.utc)
             except (OSError, OverflowError, ValueError):
                 syslog_anchor = None
         for path in args.syslog:
@@ -236,7 +276,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 evs, st = syslog_src.parse(path, now=syslog_anchor,
                                            tz=syslog_tz, lang=lang)
             except (ValueError, OSError) as e:
-                print(f"--syslog {path}: {e}", file=sys.stderr)
+                _erreur(f"--syslog {path}: {e}")
                 return 2
             # Rafales : detectees ICI et non dans syslog.parse(), qui doit
             # rester un pur etage decoder (contrat de timeline.py) et dont les
@@ -252,7 +292,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             try:
                 evs, st = auditd.parse(path, lang)
             except (ValueError, OSError) as e:
-                print(f"--audit {path}: {e}", file=sys.stderr)
+                _erreur(f"--audit {path}: {e}")
                 return 2
             timeline.add_source(f"audit:{Path(path).name}", evs, st)
         for path in args.changes:
@@ -260,7 +300,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             try:
                 evs, st = changes.parse(path, lang)
             except (ValueError, OSError) as e:
-                print(f"--changes: {e}", file=sys.stderr)
+                _erreur(f"--changes: {e}")
                 return 2
             timeline.add_source(f"changes:{Path(path).name}", evs, st)
     # Balayages de ports : lus dans la CAPTURE, donc disponibles meme sans
@@ -280,12 +320,15 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         # une ligne de comptabilite fausse a cote d'un fait vrai.
         timeline.events.extend(balayages)
         timeline.events.sort(key=lambda e: e.ts)
-    # Comparer les heures avant que la fenetre TCP retire les changements.
+    # Comparer les heures avant que la fenetre retire les changements.
     clock_mismatch = capture_clock_mismatch(cap, timeline)
-    if timeline is not None:
+    if timeline is not None and cap.tcp_packets:
         # Fenetre : les changements des 15 min qui precedent la capture ;
-        # rien apres sa fin ne peut expliquer ce qu'elle contient.
-        timeline = timeline.window(cap.t_first, cap.t_last)
+        # rien apres sa fin ne peut expliquer ce qu'elle contient. Ses bornes
+        # sont celles de TOUS les paquets : un seul SYN avant une panne UDP
+        # arretait la chronologie a ce SYN, et le changement qui l'expliquait
+        # n'etait plus propose.
+        timeline = timeline.window(cap.t_first_seen, cap.t_fin_journaux)
 
     # UN seul rendu JSON, partage entre --json et --explain. Deux appels
     # separes avaient deja diverge une fois : celui d'--explain omettait le
@@ -318,10 +361,13 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             # UDP et orphelins compris : sans eux, la synthese narrative
             # expliquerait une capture dont elle ignore une partie - et elle
             # le ferait avec aplomb.
-            print(explain(rapport_json, lang))
-            print()
+            #
+            # Avec --json, elle part sur la sortie d'erreur : a la suite du
+            # JSON, elle le rendait illisible pour le script qui l'attend.
+            print(explain(rapport_json, lang) + "\n",
+                  file=sys.stderr if args.json else sys.stdout)
         except ExplainUnavailable as e:
-            print(t("explain.unavailable", lang, e=e), file=sys.stderr)
+            _erreur(t("explain.unavailable", lang, e=e))
 
     # Code retour utilisable en script : 0 = rien d'anormal, 1 = au moins un
     # verdict non-RAS (meme convention que grep : "trouve" vs "rien trouve").
@@ -383,7 +429,9 @@ def cmd_capture(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 2
     try:
-        return subprocess.call(cmd)
+        # 0 ou 2, rien d'autre : 1 est le code d'un verdict, et bash comme
+        # powershell le rendent a la moindre erreur du script.
+        return 0 if subprocess.call(cmd) == 0 else 2
     except FileNotFoundError:
         # bash absent (Alpine/busybox, image distroless) ou powershell hors
         # du PATH : un traceback nu n'aide personne.
@@ -393,26 +441,25 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
 def cmd_compare(args: argparse.Namespace) -> int:
     """Compare deux captures du meme trafic prises en deux points."""
-    from rich.console import Console
     from rich.text import Text
 
-    from .compare import comparer
+    from .compare import comparer_captures
+    from .report import Ecran
 
     lang = resolve_lang(args.lang)
 
-    try:
-        resultats, diag = comparer(args.amont, args.aval, lang)
-    except FileNotFoundError as e:
-        print(t("err.file_not_found", lang, path=e.filename), file=sys.stderr)
-        return 2
-    except ValueError as e:
-        print(f"{e}", file=sys.stderr)
-        return 2
+    captures = []
+    for chemin in (args.amont, args.aval):
+        cap = _lire_capture(chemin, lang, nomme=True)
+        if cap is None:
+            return 2
+        captures.append(cap)
+    resultats, diag = comparer_captures(*captures, lang)
 
     # En mode --json, RIEN d'autre ne doit sortir sur stdout : une seule
     # ligne de contexte suffit a rendre la sortie non parsable par le script
     # appelant. Les avertissements partent alors sur stderr.
-    con = Console(file=sys.stderr if args.json else None)
+    con = Ecran(file=sys.stderr if args.json else None)
     con.print()
     con.print(Text(t("compare.diag", lang, a=diag["flux_a"], b=diag["flux_b"],
                      communs=diag["flux_communs"]), style="dim"))
@@ -485,7 +532,7 @@ def cmd_rules(args: argparse.Namespace) -> int:
         rules = (load_rules(args.rules) + load_dns_rules(args.rules)
                  + load_udp_rules(args.rules))
     except RuleError as e:
-        print(t("err.rules", lang, e=e), file=sys.stderr)
+        _erreur(t("err.rules", lang, e=e))
         return 2
     # Le JETON de verdict est garde tel quel ici, et non son libelle : cette
     # sortie sert a ecrire des regles (--rules), donc a manipuler des
@@ -494,6 +541,30 @@ def cmd_rules(args: argparse.Namespace) -> int:
         print(f"{r.scope:<5} {r.priority:>3}  {r.verdict:<7} {r.id:<30} "
               f"{r.title_for(lang)}")
     return 0
+
+
+def _au_moins(minimum: int, lang: str):
+    """Un entier avec un plancher, pour argparse, qui sort alors en 2.
+    `--duration -5` capturait zero seconde et annoncait un bundle pret."""
+    def entier(texte: str) -> int:
+        n = int(texte)
+        if n < minimum:
+            raise argparse.ArgumentTypeError(
+                t("err.too_small", lang, n=n, minimum=minimum))
+        return n
+    entier.__name__ = "int"        # le nom qu'argparse cite pour « abc »
+    return entier
+
+
+def _abandonne(flux) -> None:
+    """L'interpreteur vide ses sorties en se fermant : sur une sortie coupee ou
+    pleine, il y laisserait une trace et le code 120."""
+    try:
+        nulle_part = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nulle_part, flux.fileno())
+        os.close(nulle_part)
+    except (OSError, ValueError, AttributeError):
+        pass                       # sortie remplacee par un test, ou fermee
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -515,7 +586,7 @@ def main(argv: list[str] | None = None) -> int:
     # AVANT de lire --lang, donc l'option ne peut pas traduire sa propre aide.
     # La variable d'environnement, elle, est lisible tout de suite.
     hlang = resolve_lang()
-    p = argparse.ArgumentParser(
+    p = _Arguments(
         prog="netverdict",
         description=t("help.description", hlang),
     )
@@ -546,14 +617,16 @@ def main(argv: list[str] | None = None) -> int:
     pa.add_argument("--rules", action="append", default=[],
                     help=t("help.rules", hlang))
     pa.add_argument("--json", action="store_true", help=t("help.json", hlang))
-    pa.add_argument("--top", type=int, default=10, help=t("help.top", hlang))
+    pa.add_argument("--top", type=_au_moins(0, hlang), default=10,
+                    help=t("help.top", hlang))
     pa.add_argument("--explain", action="store_true",
                     help=t("help.explain", hlang))
     add_lang(pa)
     pa.set_defaults(func=cmd_analyze)
 
     pc = sub.add_parser("capture", help=t("help.capture", hlang))
-    pc.add_argument("--duration", type=int, help=t("help.duration", hlang))
+    pc.add_argument("--duration", type=_au_moins(1, hlang),
+                    help=t("help.duration", hlang))
     pc.add_argument("--out", help=t("help.out", hlang))
     add_lang(pc)
     pc.set_defaults(func=cmd_capture)
@@ -563,7 +636,7 @@ def main(argv: list[str] | None = None) -> int:
     pcmp.add_argument("aval", help=t("help.aval", hlang))
     pcmp.add_argument("--json", action="store_true",
                       help=t("help.compare_json", hlang))
-    pcmp.add_argument("--top", type=int, default=10,
+    pcmp.add_argument("--top", type=_au_moins(0, hlang), default=10,
                       help=t("help.compare_top", hlang))
     add_lang(pcmp)
     pcmp.set_defaults(func=cmd_compare)
@@ -574,8 +647,35 @@ def main(argv: list[str] | None = None) -> int:
     add_lang(pr)
     pr.set_defaults(func=cmd_rules)
 
-    args = p.parse_args(argv)
-    return args.func(args)
+    langue = None
+    try:
+        try:
+            args = p.parse_args(argv)
+            langue = args.lang
+            return args.func(args)
+        finally:
+            # ICI, et pas a la fermeture de l'interpreteur, ou plus personne ne
+            # peut choisir le code retour. L'aide et les erreurs d'argparse y
+            # passent aussi : il les ecrit, puis sort.
+            for flux in (sys.stdout, sys.stderr):
+                if flux is not None:
+                    flux.flush()
+    except OSError as e:
+        # Les fichiers lus ont deja leurs filets : ce qui arrive ici est la
+        # sortie qui ne s'ecrit plus. Elle rendait une trace, avec le code 1
+        # d'un verdict ou le 120 de l'interpreteur.
+        _abandonne(sys.stdout)
+        try:
+            # Lecteur parti (`| head`) : il a ce qu'il voulait, rien a dire.
+            # Windows le signale par EINVAL.
+            if not (isinstance(e, BrokenPipeError)
+                    or (os.name == "nt" and e.errno == errno.EINVAL)):
+                _erreur(t("err.stopped", resolve_lang(langue), e=e))
+            sys.stderr.flush()
+        except (OSError, AttributeError):
+            # `> journal 2>&1` sur un disque plein : nulle part ou le dire.
+            _abandonne(sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

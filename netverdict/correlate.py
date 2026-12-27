@@ -292,19 +292,24 @@ def _norm_ip(value: str) -> str:
     Comparer les chaines brutes faisait echouer la jointure sur TOUT flux
     IPv6, sans aucun signal — la panne muette typique.
 
+    Une socket double pile jointe en IPv4 se nomme "::ffff:10.0.0.5" sur la
+    machine, et 10.0.0.5 sur le fil. C'est le cas de tout service qui ecoute
+    sur "::" (Java, Node, Go...).
+
     Une valeur non analysable revient telle quelle en minuscules : mieux vaut
     une comparaison litterale qu'une exception sur une donnee douteuse.
     """
     import ipaddress
 
-    txt = (value or "").strip().lower()
+    # La zone d'abord : ss ecrit « [fe80::1]%eth0 », Windows « fe80::1%12 ».
+    txt = (value or "").strip().lower().split("%", 1)[0].strip("[]")
     if not txt:
         return ""
-    txt = txt.split("%", 1)[0]            # retire l'identifiant de zone
     try:
-        return ipaddress.ip_address(txt).compressed
+        ip = ipaddress.ip_address(txt)
     except ValueError:
         return txt
+    return (getattr(ip, "ipv4_mapped", None) or ip).compressed
 
 
 def _same_endpoint(ip_a: str, port_a: int, ip_b: str, port_b: int) -> bool:

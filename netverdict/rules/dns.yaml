@@ -35,10 +35,14 @@ rules:
         # Sans la seconde forme, une question unique restee muette pendant
         # cinq minutes ne produisait AUCUN verdict : `attempts >= 2` la
         # rejetait, et « la capture s'arrete trop tot » ne s'appliquait plus
-        # (revue du 15/08/2026).
+        # (revue du 15/08/2026). A 5 s pile, la capture passe encore pour trop
+        # courte (CAPTURE_TAIL_S) : sans la seconde condition, les deux regles
+        # se contredisaient dans le meme rapport.
         - any:
             - "attempts >= 2"
-            - "observed_ms >= 5000"
+            - all:
+                - "observed_ms >= 5000"
+                - "capture_ends_first == false"
     evidence:
       - "{attempts} questions pour {qname} ({qtype}) vers {resolver}, aucune reponse en {observed_ms:.0f} ms"
       - "resolveurs interroges : {resolvers_tried}"

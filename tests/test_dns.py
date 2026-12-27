@@ -14,8 +14,8 @@ import dpkt
 import pytest
 
 from netverdict.dns import (DELAY_ATTRIBUTION_WINDOW_S, NEW_RESOLUTION_GAP_S,
-                            build_resolutions, compute_dns_signals,
-                            link_flows, parse_dns_datagram)
+                            _read_records, build_resolutions,
+                            compute_dns_signals, link_flows, parse_dns_datagram)
 from netverdict.rules.engine import evaluate_dns, load_dns_rules, load_rules
 
 CLIENT = "10.0.0.42"
@@ -682,18 +682,18 @@ def test_les_octets_tcp_53_sont_bien_conserves_par_le_lecteur(tmp_path):
 def test_une_reponse_PARSABLE_mais_tronquee_ne_publie_pas_ses_adresses():
     """Verrou de la garde `if coupe` de parse_dns_datagram.
 
-    Les tests de troncature existants coupent la ou dpkt echoue de toute
-    facon : `_read_answers` rend alors ([], False) tout seul, et retirer la
+    Les tests de troncature existants coupent la ou la lecture echoue de toute
+    facon : `_read_records` rend alors ([], False) tout seul, et retirer la
     garde ne cassait rien (revue du 15/08/2026). Le cas dangereux est
-    l'inverse - un message que dpkt parse SANS BRONCHER alors qu'il manque des
+    l'inverse - un message qui se lit SANS BRONCHER alors qu'il manque des
     octets, ce qui arrive des qu'une section additionnelle (l'OPT record
     d'EDNS0, par exemple) est coupee par le snaplen. Sans la garde, netverdict
     publierait des adresses tirees d'un message incomplet comme si elles
     etaient completes.
     """
     corps = dns_bytes(response=True, answers=("10.0.0.5",))
-    # dpkt lit ces octets parfaitement...
-    lisible, ok = __import__("netverdict.dns", fromlist=["_read_answers"])._read_answers(corps)
+    # Ces octets se lisent parfaitement...
+    lisible, ok, _ = _read_records(corps, 1, 1, 0)
     assert ok is True and lisible == ["10.0.0.5"]
     # ...mais le datagramme d'origine en annoncait davantage.
     m = parse_dns_datagram(1.0, RESOLVER, CLIENT, 53, 5000, corps,

@@ -360,13 +360,49 @@ def test_horloge_compare_le_changement_le_plus_proche_avant_fenetrage(
     args = ["analyze", str(capture), "--lang", lang, "--changes", str(changes)]
     assert main([*args, "--json"]) == 1
     report = json.loads(capsys.readouterr().out)
-    assert [e["message"] for e in report["timeline"]["events"]] == ["Context"]
+    # Fenetre : de 15 min avant le premier paquet (0) au dernier (600).
+    dedans = ["Policy" for ts in dates if -900 <= ts <= 600]
+    assert [e["message"] for e in report["timeline"]["events"]] == ["Context", *dedans]
     if avertir:
         assert report["clock_warning"] == message
     else:
         assert "clock_warning" not in report
     assert main(args) == 1
     assert capsys.readouterr().out.count(message) == int(avertir)
+
+
+def test_un_syn_isole_ne_coupe_pas_la_chronologie_d_une_panne_udp(tmp_path, capsys):
+    """La fenetre s'arretait au dernier paquet TCP : un seul SYN, un quart
+    d'heure avant la panne, faisait disparaitre le changement qui l'explique."""
+    changes = tmp_path / "service.json"
+    changes.write_text(json.dumps([
+        {"ts": 990, "message": "Service arrete", "category": "service"},
+        {"ts": 1000.5, "message": "Trop tard", "category": "service"}]))
+    panne = [udp(1000, CLIENT, SERVEUR, 40000, 1812), icmp_pour_udp(1000.25, code=3)]
+    syn = _tcp(10, CLIENT, SERVEUR, 40123, 80, dpkt.tcp.TH_SYN, 10, 0)
+    for trames, fenetree in (([syn, *panne], True), (panne, False)):
+        capture = _ecrire_pcap(tmp_path / "mixte.pcap", trames)
+        assert main(["analyze", str(capture), "--changes", str(changes), "--json"]) == 1
+        report = json.loads(capsys.readouterr().out)
+        assert [s["message"] for s in report["udp"][0]["suspects"]] == ["Service arrete"]
+        assert report["timeline"]["windowed"] is fenetree
+        assert [e["message"] for e in report["timeline"]["events"]] == (
+            ["Service arrete"] if fenetree else ["Service arrete", "Trop tard"])
+
+
+def test_un_paquet_tcp_seul_apres_une_heure_de_silence_ferme_la_fenetre(tmp_path, capsys):
+    """Une connexion muette, puis un RST : ce qui l'a precede l'explique. Date
+    aussi loin des autres, un paquet qui n'est pas TCP passe pour mal date."""
+    changes = tmp_path / "pare-feu.json"
+    changes.write_text(json.dumps([{"ts": 8990, "message": "Regle rechargee"}]))
+    session = [_tcp(1000 + i, CLIENT, SERVEUR, 40123, 5432, TH_PUSH | TH_ACK, 10 + i, 1, b"x")
+               for i in range(3)]
+    rst = _tcp(9000, SERVEUR, CLIENT, 5432, 40123, dpkt.tcp.TH_RST, 1, 0)
+    for dernier, attendu in ((rst, ["Regle rechargee"]), (udp(9000, CLIENT, SERVEUR, 1, 2), [])):
+        capture = _ecrire_pcap(tmp_path / "c.pcap", [*session, dernier])
+        main(["analyze", str(capture), "--changes", str(changes), "--json"])
+        report = json.loads(capsys.readouterr().out)
+        assert [e["message"] for e in report["timeline"]["events"]] == attendu
 
 
 def test_cli_strategie_intune_sur_deux_resolutions_et_temoin(tmp_path, capsys):

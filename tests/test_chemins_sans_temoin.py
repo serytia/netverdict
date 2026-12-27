@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 
+import dpkt
 import pytest
 from dpkt.tcp import TH_SYN
 from make_fixtures import CLIENT, SERVER, _tcp, write_pcap
@@ -134,7 +135,7 @@ class TestAncrageDeLAnneeSyslog:
         assert len(evs) == 1, (
             "l'evenement doit tomber dans la fenetre de la capture (1970) ; "
             "date sur l'horloge du poste il en sortirait de plusieurs decennies")
-        # Ancre = t_last de la capture (~3 s), donc 1970 : l'horodatage resolu
+        # Ancre = fin de la capture (~3 s), donc 1970 : l'horodatage resolu
         # doit rester au voisinage de l'epoch, jamais dans l'annee courante.
         assert abs(evs[0]["ts"]) < 86400.0
 
@@ -145,7 +146,7 @@ class TestAncrageDeLAnneeSyslog:
         l'horloge du poste et la correlation tombait a zero."""
         pcap = tmp_path / "epoch0.pcap"
         # Trois SYN sans reponse, tous horodates exactement 0.0 :
-        # t_first == t_last == 0.0.
+        # la capture commence et finit a 0.0.
         write_pcap(pcap, [_tcp(0.0, CLIENT, SERVER, 51001, 443, TH_SYN, seq=1000)
                           for _ in range(3)])
         log = tmp_path / "fw.log"
@@ -162,6 +163,21 @@ class TestAncrageDeLAnneeSyslog:
         # Datee sur 1970 (l'ancre), la ligne « Jan 1 00:00:00 » vaut exactement
         # l'epoch 0. Datee sur l'horloge du poste elle vaudrait ~1,8 milliard.
         assert evs[0]["ts"] == 0.0
+
+    def test_une_capture_sans_tcp_donne_aussi_l_annee(self, tmp_path, capsys):
+        """L'ancre venait du dernier paquet TCP : une capture DNS ou syslog
+        archivee datait ses journaux de l'annee en cours."""
+        log = tmp_path / "fw.log"
+        log.write_text(self.LIGNE, encoding="utf-8")
+        pcap = tmp_path / "udp.pcap"
+        datagramme = dpkt.udp.UDP(sport=41000, dport=514, data=b"x" * 20, ulen=28)
+        ip = dpkt.ip.IP(src=b"\x0a\x00\x00\x01", dst=b"\x0a\x00\x00\x02",
+                        p=dpkt.ip.IP_PROTO_UDP, data=datagramme, len=48)
+        write_pcap(pcap, [(3.0, bytes(dpkt.ethernet.Ethernet(data=ip)))])
+        assert main(["analyze", str(pcap), "--syslog", str(log),
+                     "--syslog-tz", "UTC", "--json"]) == 0
+        ev, = json.loads(capsys.readouterr().out)["timeline"]["events"]
+        assert ev["ts"] == 0.0
 
 
 class TestTriDesAttributionsProcess:

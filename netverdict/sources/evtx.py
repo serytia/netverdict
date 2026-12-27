@@ -43,10 +43,12 @@ Choix assumes :
 from __future__ import annotations
 
 import re
+import shutil
+import tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from ..i18n import DEFAULT_LANG, t
 from ..timeline import ConnectionInfo, SourceStats, TimelineEvent
@@ -90,14 +92,16 @@ _EVTX_MAGIC = b"ElfFile\x00"
 # TimeCreated/@SystemTime : wevtutil rend "2026-07-24T14:03:22.1234567Z"
 # (fraction jusqu'a 7 chiffres = ticks Windows de 100ns, suffixe Z) MAIS
 # python-evtx rend "2026-07-24 14:03:22.123456" -- separateur ESPACE, pas
-# de Z (datetime.isoformat(" ") dans Evtx/Nodes.py). Les deux sont de
-# l'UTC ; accepter les deux formes, sinon le chemin .evtx binaire compte
-# 100 % des records en unparsed (constate en revue).
+# de Z (datetime.isoformat(" ") dans Evtx/Nodes.py) -- et, depuis sa 0.8,
+# "2026-07-24 14:03:22.123456+00:00". Les trois sont de l'UTC ; il faut les
+# accepter toutes, sinon le chemin .evtx binaire compte 100 % des records en
+# unparsed. C'est arrive : jusqu'a la 0.11.0, aucun .evtx n'etait lu, et
+# aucun essai ne passait par la vraie bibliotheque.
 _TS_RE = re.compile(
     r"^(?P<y>\d{4})-(?P<mo>\d{2})-(?P<d>\d{2})"
     r"[T ](?P<h>\d{2}):(?P<mi>\d{2}):(?P<s>\d{2})"
     r"(?:\.(?P<frac>\d+))?"
-    r"Z?$"
+    r"(?:Z|\+00:00)?$"
 )
 
 # Declaration XML (<?xml ... ?>) : on la retire avant d'envelopper/reparser,
@@ -227,13 +231,12 @@ _LEVEL_DEFAULT: dict[str, tuple[str, int]] = {
 # rapport (cf. _LEVEL_DEFAULT.get(level, ("info", 0)) plus bas).
 
 
-def _read_text(path: Path, lang: str = DEFAULT_LANG) -> str:
-    """Lit le fichier XML en detectant l'encodage par BOM plutot que par
+def _read_text(raw: bytes, path: Path, lang: str = DEFAULT_LANG) -> str:
+    """Decode le fichier XML en detectant l'encodage par BOM plutot que par
     extension : wevtutil suit l'encodage de sortie de la console qui l'a
     lance (une redirection PowerShell peut ecrire en UTF-16), le BOM est
     le seul indice fiable, comme utf-8-sig pour le JSON dans hostsnap.py.
     """
-    raw = path.read_bytes()
     try:
         if raw.startswith(b"\xff\xfe"):
             return raw.decode("utf-16-le")
@@ -255,7 +258,7 @@ def _strip_decl(text: str) -> str:
 
 def _parse_system_time(value: str) -> Optional[float]:
     """TimeCreated/@SystemTime : ISO8601 UTC, fraction de seconde optionnelle
-    (jusqu'a 7 chiffres -- ticks Windows de 100ns) et suffixe Z obligatoire.
+    (jusqu'a 7 chiffres -- ticks Windows de 100ns), suffixe Z, +00:00 ou rien.
 
     Parse a la main plutot que via datetime.fromisoformat : on garde un
     controle total sur l'echec (jamais une exception qui remonte, juste un
@@ -563,9 +566,9 @@ def _parse_event_element(ev: ET.Element) -> Optional[TimelineEvent]:
     )
 
 
-def _parse_xml_file(path: Path, stats: SourceStats,
+def _parse_xml_file(raw: bytes, path: Path, stats: SourceStats,
                     lang: str = DEFAULT_LANG) -> list[TimelineEvent]:
-    text = _read_text(path, lang)
+    text = _read_text(raw, path, lang)
     try:
         root = _wrap_and_parse(text)
     except Exception as exc:
@@ -584,8 +587,30 @@ def _parse_xml_file(path: Path, stats: SourceStats,
     return events
 
 
-def _parse_binary(path: Path, stats: SourceStats,
-                  lang: str = DEFAULT_LANG) -> list[TimelineEvent]:
+def _records(log, stats: SourceStats) -> Iterator:
+    """Les records de TOUS les blocs du fichier, pas des seuls blocs que
+    l'en-tete annonce.
+
+    Windows ne met l'en-tete a jour qu'a la fermeture du journal : copie a
+    chaud (cliche instantane, copie d'un disque), il compte les blocs d'avant.
+    `log.records()` s'arrete a ce compte, et rendait 457 evenements sur les
+    1160 d'un journal System, sans rien dire. Un bloc jamais ecrit est vide :
+    sa signature manque."""
+    entete = log.get_file_header()
+    for i, bloc in enumerate(entete.chunks(include_inactive=True)):
+        if i < entete.chunk_count():
+            yield from bloc.records()
+        elif bloc.check_magic():
+            try:
+                yield from bloc.records()
+            except Exception:
+                # Ce bloc pouvait etre en cours d'ecriture : il ne doit pas
+                # couter les autres. Il compte comme une entree illisible.
+                stats.total_lines += 1
+                stats.unparsed += 1
+
+
+def _python_evtx(lang: str):
     try:
         # Import paresseux : python-evtx est un extra optionnel ([evtx]),
         # jamais charge tant qu'on lit du XML (le cas courant, zero
@@ -593,11 +618,17 @@ def _parse_binary(path: Path, stats: SourceStats,
         import Evtx.Evtx as evtx
     except ImportError as exc:
         raise ValueError(t("err.evtx_no_lib", lang)) from exc
+    return evtx
 
+
+def _parse_binary(path: Path, stats: SourceStats, lang: str = DEFAULT_LANG,
+                  copie: Optional[Path] = None) -> list[TimelineEvent]:
+    """`copie` : ou lire les octets quand `path` ne se relit pas (tuyau)."""
+    evtx = _python_evtx(lang)
     events: list[TimelineEvent] = []
     try:
-        with evtx.Evtx(str(path)) as log:
-            for record in log.records():
+        with evtx.Evtx(str(copie or path)) as log:
+            for record in _records(log, stats):
                 stats.total_lines += 1
                 try:
                     root = ET.fromstring(_strip_decl(record.xml()))
@@ -629,13 +660,25 @@ def parse(path: str | Path,
     path = Path(path)
     stats = SourceStats()
 
+    # Le fichier n'est ouvert QU'UNE fois. Un tuyau (`--events /dev/stdin`) ne
+    # se relit pas : rouvert apres la lecture de la signature, il rendait un
+    # contenu vide et le rapport disait « aucun evenement ».
     with path.open("rb") as f:
         head = f.read(8)
-
-    if head == _EVTX_MAGIC:
-        events = _parse_binary(path, stats, lang)
-    else:
-        events = _parse_xml_file(path, stats, lang)
+        if head != _EVTX_MAGIC:
+            events = _parse_xml_file(head + f.read(), path, stats, lang)
+        elif path.is_file():
+            events = _parse_binary(path, stats, lang)
+        else:
+            # python-evtx veut un vrai fichier (mmap). S'il manque, on le dit
+            # avant de recopier, par blocs, un journal qui fait parfois 4 Go.
+            _python_evtx(lang)
+            with tempfile.TemporaryDirectory() as d:
+                copie = Path(d) / "journal.evtx"
+                with copie.open("wb") as g:
+                    g.write(head)
+                    shutil.copyfileobj(f, g)
+                events = _parse_binary(path, stats, lang, copie)
 
     # Garde-fou constate sur machine reelle : `sysmon -i` SANS config
     # n'active pas NetworkConnect (EID3). Les events Sysmon se parsent alors

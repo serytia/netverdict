@@ -25,11 +25,12 @@ regle fausse en puissance.
 
 from __future__ import annotations
 
+import math
 import string
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, get_args, get_type_hints
 
 import yaml
 
@@ -187,6 +188,50 @@ class _EvidenceFormatter(string.Formatter):
 _FMT = _EvidenceFormatter()
 
 
+def _interpole(phrase: str, signaux: dict) -> str:
+    try:
+        return _FMT.vformat(phrase, (), signaux)
+    except (ValueError, TypeError, AttributeError, LookupError) as e:
+        raise RuleError(f"gabarit fautif: {phrase!r} ({e})")
+
+
+_BLOCS = (dict, list, set)
+
+
+def _identifiant(v: Any) -> Any:
+    """Un nombre fait un id valable, et il reste un nombre dans le JSON. Tout
+    le reste devient du texte : sans guillemets, YAML lit 2026-12-27 comme une
+    date, no comme un booleen, et .nan n'est egal a rien, pas meme a lui."""
+    if v is None or isinstance(v, _BLOCS):
+        raise RuleError(f"id de regle inutilisable: {v!r}")
+    return v if type(v) is int or (type(v) is float and math.isfinite(v)) else str(v)
+
+
+def _texte(d: dict, champ: str, defaut: Optional[str] = None) -> str:
+    """Un champ de texte. YAML lit 404, yes ou une date sans guillemets comme
+    autre chose que du texte : ils en redeviennent ici. Une liste ou un bloc a
+    la place d'une phrase, en revanche, est une faute."""
+    v = d.get(champ)
+    if v is None:
+        v = defaut
+    if v is None or isinstance(v, _BLOCS):
+        raise RuleError(f"Regle {d['id']!r}: {champ} attend un texte, pas {v!r}")
+    return str(v)
+
+
+def _ou_liste_vide(v: Any) -> Any:
+    """Rien d'ecrit vaut une liste vide. `false` ou `0`, non : c'est une faute."""
+    return [] if v in (None, "", {}) else v
+
+
+def _phrases(d: dict, champ: str) -> list[str]:
+    v = _ou_liste_vide(d.get(champ))
+    if not isinstance(v, list) or not all(isinstance(p, str) for p in v):
+        raise RuleError(f"Regle {d['id']!r}: {champ} attend une liste de phrases "
+                        f"entre guillemets, pas {v!r}")
+    return list(v)
+
+
 @dataclass
 class Rule:
     id: str
@@ -213,20 +258,28 @@ class Rule:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Rule":
+        if not isinstance(d, dict):
+            raise RuleError(f"une regle est un bloc de champs, pas {d!r}")
         missing = {"id", "verdict", "title", "when"} - set(d)
         if missing:
             raise RuleError(f"Regle {d.get('id', '?')!r}: champs manquants {missing}")
-        if d["verdict"] not in VERDICTS:
+        ident = _identifiant(d["id"])
+        if _texte(d, "verdict") not in VERDICTS:
             raise RuleError(f"Regle {d['id']!r}: verdict {d['verdict']!r} inconnu "
                             f"(attendu: {sorted(VERDICTS)})")
         scope = d.get("scope", "flow")
-        if scope not in SCOPES:
+        if not isinstance(scope, str) or scope not in SCOPES:
             raise RuleError(f"Regle {d['id']!r}: scope {scope!r} inconnu "
                             f"(attendu: {sorted(SCOPES)})")
         notice = d.get("notice", False)
         if not isinstance(notice, bool):
             raise RuleError(f"Regle {d['id']!r}: notice vaut true ou false, "
                             f"pas {notice!r}")
+        try:
+            priorite = int(d.get("priority", 50))
+        except (TypeError, ValueError, OverflowError):
+            raise RuleError(f"Regle {d['id']!r}: priority attend un nombre, "
+                            f"pas {d['priority']!r}")
         # Champs freres `<champ>_<lang>` pour toute langue connue autre que le
         # francais, qui est porte par le champ nu. Une regle utilisateur qui
         # n'en fournit aucun reste parfaitement valide : elle sortira en
@@ -244,23 +297,24 @@ class Rule:
             # de test : le champ nu est fixe en francais par construction).
             if lang == "fr":
                 continue
-            if d.get(f"title_{lang}"):
-                titres[lang] = d[f"title_{lang}"]
-            if d.get(f"evidence_{lang}"):
-                preuves[lang] = list(d[f"evidence_{lang}"])
-            if d.get(f"remediation_{lang}"):
-                remedes[lang] = str(d[f"remediation_{lang}"]).strip()
+            if titre := _texte(d, f"title_{lang}", ""):
+                titres[lang] = titre
+            if phrases := _phrases(d, f"evidence_{lang}"):
+                preuves[lang] = phrases
+            if remede := _texte(d, f"remediation_{lang}", "").strip():
+                remedes[lang] = remede
+        sauf = _ou_liste_vide(d.get("unless"))
         return cls(
-            id=d["id"],
+            id=ident,
             scope=scope,
             verdict=d["verdict"],
-            priority=int(d.get("priority", 50)),
-            confidence=d.get("confidence", "moyenne"),
-            title=d["title"],
+            priority=priorite,
+            confidence=_texte(d, "confidence", "moyenne"),
+            title=_texte(d, "title"),
             when=Clause.parse(d["when"]),
-            unless=Clause.parse({"any": d["unless"]}) if d.get("unless") else None,
-            evidence=list(d.get("evidence", [])),
-            remediation=str(d.get("remediation", "")).strip(),
+            unless=Clause.parse({"any": sauf}) if sauf != [] else None,
+            evidence=_phrases(d, "evidence"),
+            remediation=_texte(d, "remediation", "").strip(),
             notice=notice,
             title_i18n=titres,
             evidence_i18n=preuves,
@@ -314,7 +368,7 @@ class FlowVerdict:
 def load_rules(extra_files: Optional[list[str | Path]] = None) -> list[Rule]:
     """Regles de flux TCP (scope `flow`) : builtin.yaml + fichiers utilisateur."""
     return _load([Path(__file__).parent / "builtin.yaml"], extra_files,
-                 scope="flow", probe=FlowSignals().as_dict())
+                 scope="flow", signaux=FlowSignals)
 
 
 def load_dns_rules(extra_files: Optional[list[str | Path]] = None) -> list[Rule]:
@@ -323,26 +377,64 @@ def load_dns_rules(extra_files: Optional[list[str | Path]] = None) -> list[Rule]
     Les memes fichiers `--rules` sont relus ici : une regle utilisateur est
     routee par son `scope`, pas par le fichier ou elle se trouve."""
     return _load([Path(__file__).parent / "dns.yaml"], extra_files,
-                 scope="dns", probe=DnsSignals().as_dict())
+                 scope="dns", signaux=DnsSignals)
 
 
 def load_udp_rules(extra_files: Optional[list[str | Path]] = None) -> list[Rule]:
     """Regles de conversation UDP (scope `udp`) : udp.yaml + utilisateur."""
     return _load([Path(__file__).parent / "udp.yaml"], extra_files,
-                 scope="udp", probe=UdpSignals().as_dict())
+                 scope="udp", signaux=UdpSignals)
+
+
+def _regles_du_fichier(f: Path) -> list:
+    """Un fichier absent, illisible ou mal forme est une RuleError comme les
+    autres. Sans cela, une faute de frappe sur --rules sortait en trace, avec
+    le code 1 : celui d'un verdict."""
+    try:
+        doc = yaml.safe_load(f.read_text(encoding="utf-8"))
+    except OSError as e:
+        raise RuleError(f"{f}: {e.strerror or e}")
+    except (yaml.YAMLError, ValueError, RecursionError) as e:
+        raise RuleError(f"{f}: {' '.join(str(e).split())}")
+    if doc in (None, "", []):            # fichier vide, ou tout en commentaire
+        doc = {}
+    regles = _ou_liste_vide(doc.get("rules")) if isinstance(doc, dict) else None
+    if not isinstance(regles, list):
+        raise RuleError(f"{f}: une liste de regles est attendue sous `rules:`")
+    return regles
+
+
+# Les phrases toutes faites qu'`evaluate` ajoute aux signaux d'un flux, pour
+# les preuves seulement.
+_CONTEXTES = dict.fromkeys(("rtt_context", "dsack_context", "echanges_context"), "")
+
+
+def _sondes(classe) -> list[dict]:
+    """Deux jeux de signaux pour eprouver une regle : les valeurs par defaut,
+    puis les memes avec les champs facultatifs remplis d'une valeur de leur
+    type. A None, un champ echappe aux comparaisons comme aux gabarits : la
+    faute n'y sortait qu'au premier flux ou il est mesure."""
+    vide, pleine = classe(), classe()
+    for nom, genre in get_type_hints(classe).items():
+        if getattr(pleine, nom) is None:
+            setattr(pleine, nom, get_args(genre)[0](1))
+    return [vide.as_dict(), pleine.as_dict()]
 
 
 def _load(base: list[Path], extra_files: Optional[list[str | Path]],
-          scope: str, probe: dict) -> list[Rule]:
+          scope: str, signaux: type) -> list[Rule]:
     files = list(base) + [Path(p) for p in (extra_files or [])]
     rules: list[Rule] = []
     seen_ids: set[str] = set()
-    # Dry-run de chaque regle sur un jeu de signaux vide : une typo de champ
+    # Dry-run de chaque regle sur des signaux de synthese : une typo de champ
     # explose ICI, au chargement, pas au milieu d'une analyse.
+    sondes = _sondes(signaux)
     for f in files:
-        doc = yaml.safe_load(f.read_text(encoding="utf-8"))
-        for d in (doc or {}).get("rules", []):
-            r = Rule.from_dict(d)
+        for d in _regles_du_fichier(f):
+            try:
+                r = Rule.from_dict(d)
+            except RecursionError:       # `when: &a [*a]`
+                raise RuleError(f"{f}: une regle dont un bloc se contient lui-meme")
             if r.scope != scope:
                 continue                 # elle sera chargee par l'autre etage
             if r.id in seen_ids:
@@ -352,18 +444,20 @@ def _load(base: list[Path], extra_files: Optional[list[str | Path]],
                 # `valider` et non `eval` : sans court-circuit, sinon la
                 # moitie des conditions ne sont jamais eprouvees (voir
                 # Clause.valider).
-                r.when.valider(probe)
-                if r.unless is not None:
-                    r.unless.valider(probe)
-                # TOUTES les langues sont eprouvees, pas seulement le
-                # francais : une accolade fautive dans une traduction doit
-                # exploser au chargement comme n'importe quelle autre faute de
-                # regle. Sans ca, elle attendrait le premier --lang en, c'est
-                # a dire le pire moment (en pleine analyse d'incident).
-                for lang in LANGS:
-                    for t in r.evidence_for(lang):
-                        _FMT.vformat(t, (), probe)
-                    _FMT.vformat(r.remediation_for(lang), (), probe)
+                for sonde in sondes:
+                    r.when.valider(sonde)
+                    if r.unless is not None:
+                        r.unless.valider(sonde)
+                    # TOUTES les langues sont eprouvees, pas seulement le
+                    # francais : une accolade fautive dans une traduction doit
+                    # exploser au chargement comme n'importe quelle autre
+                    # faute de regle. Sans ca, elle attendrait le premier
+                    # --lang en, c'est a dire le pire moment (en pleine
+                    # analyse d'incident).
+                    for lang in LANGS:
+                        for phrase in (*r.evidence_for(lang),
+                                       r.remediation_for(lang)):
+                            _interpole(phrase, {**sonde, **_CONTEXTES})
             except RuleError as e:
                 raise RuleError(f"Regle {r.id!r} ({f.name}): {e}")
             rules.append(r)
@@ -422,10 +516,10 @@ def _matches_for(sig_dict: dict, rules: list[Rule], lang: str) -> list[Match]:
             continue
         if r.unless is not None and r.unless.eval(sig_dict):
             continue
-        ev = [_FMT.vformat(t, (), sig_dict) for t in r.evidence_for(lang)]
+        ev = [_interpole(phrase, sig_dict) for phrase in r.evidence_for(lang)]
         matches.append(Match(
             rule=r, evidence=ev, title=r.title_for(lang),
-            remediation=_FMT.vformat(r.remediation_for(lang), (), sig_dict)))
+            remediation=_interpole(r.remediation_for(lang), sig_dict)))
     matches.sort(key=lambda m: -m.rule.priority)
     return matches
 

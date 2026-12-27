@@ -1,10 +1,16 @@
 """Unitaires du parseur d'evenements Windows (netverdict/sources/evtx.py)."""
 
-from datetime import datetime, timezone
+import os
+import subprocess
+import sys
+import threading
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from netverdict.sources.evtx import parse
+from make_evtx import journal
+from netverdict.sources.evtx import _parse_system_time, parse
 
 try:
     import Evtx.Evtx  # noqa: F401
@@ -213,3 +219,143 @@ def test_evtx_binary_with_python_evtx_present_does_not_raise_import_error(tmp_pa
     # depuis 0.7.0) : voir test_i18n.py pour la bascule --lang.
     assert "no events read from this file" in stats.note
     assert "wevtutil" in stats.note   # la sortie de secours est donnee
+
+
+# ---------------------------------------------------------------------------
+# Le .evtx binaire, lu par la VRAIE bibliotheque. Jusqu'a la 0.11.0, les
+# seuls essais de ce chemin passaient un faux fichier : aucun evenement n'y
+# etait attendu, et personne n'a vu que python-evtx 0.8 avait change la forme
+# de l'heure. `--events journal.evtx` rendait 0 entree lue sur N.
+# ---------------------------------------------------------------------------
+
+_T = datetime(2026, 7, 24, 14, 3, 22, 123456, tzinfo=timezone.utc)
+_SERVICE = ("Service Control Manager", 7045, 4, _T, "POSTE-LAB-01",
+            {"ServiceName": "WazuhSvc"})
+_VEILLE = ("Microsoft-Windows-Kernel-Power", 42, 4, _T + timedelta(minutes=2),
+           "POSTE-LAB-01", {})
+_SYSMON = ("Microsoft-Windows-Sysmon", 3, 4, _T + timedelta(minutes=3),
+           "POSTE-LAB-01",
+           {"UtcTime": "2026-07-24 14:06:20.500", "ProcessId": "4242",
+            "Image": "C:\\Windows\\System32\\curl.exe", "Protocol": "tcp",
+            "Initiated": "true", "SourceIp": "10.0.0.1", "SourcePort": "51000",
+            "DestinationIp": "10.0.0.2", "DestinationPort": "443"})
+
+avec_evtx = pytest.mark.skipif(not _EVTX_LIB_PRESENT,
+                               reason="python-evtx non installe")
+
+
+def test_les_trois_ecritures_de_l_heure():
+    """wevtutil (Z), python-evtx avant sa 0.8 (rien), depuis (+00:00)."""
+    for ecrit in ("2026-07-24T14:03:22.1234567Z", "2026-07-24 14:03:22.123456",
+                  "2026-07-24 14:03:22.123456+00:00"):
+        assert _parse_system_time(ecrit) == _T.timestamp(), ecrit
+    # Ce champ est toujours en UTC : un autre decalage n'est pas le notre.
+    assert _parse_system_time("2026-07-24 14:03:22+02:00") is None
+
+
+@avec_evtx
+def test_evtx_binaire_lu_par_la_vraie_bibliotheque(tmp_path):
+    p = tmp_path / "journal.evtx"
+    p.write_bytes(journal([_SYSMON, _SERVICE, _VEILLE]))
+    events, stats = parse(p)
+    assert (stats.total_lines, stats.parsed, stats.unparsed) == (3, 3, 0)
+    assert [(e.ident, e.category) for e in events] == [
+        ("7045", "change"), ("42", "power"), ("3", "info")]
+    assert events[0].ts == pytest.approx(_T.timestamp(), abs=1e-5)
+    assert events[0].host == "POSTE-LAB-01"
+    assert "ServiceName=WazuhSvc" in events[0].message
+    # Sysmon : l'heure de la connexion, pas celle de l'ecriture du journal.
+    c = events[2].connection
+    assert events[2].ts == _parse_system_time("2026-07-24 14:06:20.500")
+    assert (c.src_ip, c.src_port, c.dst_ip, c.dst_port, c.pid, c.initiated) == (
+        "10.0.0.1", 51000, "10.0.0.2", 443, 4242, True)
+
+
+@avec_evtx
+def test_evtx_copie_a_chaud_lu_en_entier(tmp_path):
+    """L'en-tete n'annonce qu'un bloc, le fichier en a trois, dont un jamais
+    ecrit. S'arreter a l'en-tete perdait les evenements les plus recents, donc
+    ceux de l'incident, sans rien en dire."""
+    brut = bytearray(journal([_SERVICE], [_VEILLE, _SYSMON], annonces=1))
+    p = tmp_path / "chaud.evtx"
+    p.write_bytes(brut + bytes(0x10000))
+    events, stats = parse(p)
+    assert [e.ident for e in events] == ["7045", "42", "3"]
+    assert (stats.parsed, stats.unparsed) == (3, 0)
+
+
+@avec_evtx
+def test_evtx_bloc_en_cours_d_ecriture(tmp_path):
+    """Un bloc non annonce et illisible ne coute pas les blocs annonces."""
+    brut = bytearray(journal([_SERVICE], [_VEILLE], annonces=1))
+    bloc = 0x1000 + 0x10000
+    # Fin du bloc declaree au-dela du fichier, derriere un premier record long.
+    brut[bloc + 0x30:bloc + 0x34] = (0x7FFFFFFF).to_bytes(4, "little")
+    brut[bloc + 0x204:bloc + 0x208] = (0xFFFE).to_bytes(4, "little")
+    p = tmp_path / "coupe.evtx"
+    p.write_bytes(brut)
+    events, stats = parse(p)
+    assert "7045" in [e.ident for e in events]
+    assert stats.parsed == len(events) and stats.unparsed >= 1
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="pas de tuyau nomme ici")
+@pytest.mark.parametrize("genre", [
+    "xml", pytest.param("evtx", marks=avec_evtx)])
+def test_events_lu_par_un_tuyau(tmp_path, genre):
+    """`wevtutil ... | netverdict analyze x.pcap --events /dev/stdin` : un tuyau
+    ne se relit pas. La signature lue, le fichier etait rouvert vide, et le
+    rapport disait « aucun evenement »."""
+    octets = (journal([_SERVICE]) if genre == "evtx"
+              else _FRAG_7045.encode("utf-8"))
+    tuyau = tmp_path / "tuyau"
+    os.mkfifo(tuyau)
+    ecrivain = threading.Thread(target=tuyau.write_bytes, args=(octets,), daemon=True)
+    ecrivain.start()
+    events, stats = parse(tuyau)
+    ecrivain.join(5)
+    assert [e.ident for e in events] == ["7045"]
+    assert stats.unparsed == 0
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="pas de tuyau nomme ici")
+def test_sans_python_evtx_un_tuyau_n_est_pas_attendu(tmp_path, monkeypatch):
+    """Le dire apres avoir recopie 4 Go de journal n'aide personne."""
+    monkeypatch.setitem(sys.modules, "Evtx", None)
+    tuyau, fini = tmp_path / "tuyau", threading.Event()
+    os.mkfifo(tuyau)
+
+    def ecrit():
+        with tuyau.open("wb") as f:
+            f.write(b"ElfFile\x00")
+            f.flush()
+            fini.wait(10)
+    ecrivain = threading.Thread(target=ecrit, daemon=True)
+    ecrivain.start()
+    with pytest.raises(ValueError, match="python-evtx"):
+        parse(tuyau)
+    assert ecrivain.is_alive()
+    fini.set()
+    ecrivain.join(5)
+
+
+@pytest.mark.skipif(not (_EVTX_LIB_PRESENT and sys.platform == "win32"
+                         and os.environ.get("GITHUB_ACTIONS")),
+                    reason="exporte le journal de la machine : sur un runner Windows jetable, jamais sur un poste")
+def test_vrai_journal_de_windows(tmp_path):
+    """Le seul essai sur des octets ecrits par Windows. Le meme fichier, exporte
+    en XML par Windows, sert de reponse attendue."""
+    p = tmp_path / "System.evtx"
+    derniere_heure = "*[System[TimeCreated[timediff(@SystemTime) <= 3600000]]]"
+    subprocess.run(["wevtutil", "epl", "System", str(p), f"/q:{derniere_heure}"],
+                   check=True)
+    x = tmp_path / "System.xml"
+    x.write_bytes(subprocess.run(
+        ["wevtutil", "qe", str(p), "/lf:true", "/f:xml", "/uni:true"],
+        check=True, capture_output=True).stdout)
+    events, stats = parse(p)
+    attendus, _ = parse(x)
+    assert len(attendus) > 0
+    assert (stats.parsed, stats.unparsed) == (len(attendus), 0)
+    assert (Counter((e.ident, e.host, e.category, round(e.ts)) for e in events)
+            == Counter((e.ident, e.host, e.category, round(e.ts)) for e in attendus))

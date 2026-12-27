@@ -132,8 +132,10 @@ Here is a two-line `changes.jsonl` export.
 {"ts":"2026-12-06T08:31:00Z","message":"Spooler restarted","host":"pc-17","category":"service","severity":1}
 ```
 
-The timeline window starts 15 minutes before the first TCP packet and ends
-at the last TCP packet. With no TCP packets, all imported times are kept.
+The timeline window starts 15 minutes before the first packet of the capture
+and ends at the last one, whatever their protocol. A last packet that does not
+read as TCP and comes more than an hour after all the others does not count:
+its date is usually wrong. With no TCP packets, all imported times are kept.
 For each imported event and suspect, `source` names the producer and
 `source_file` identifies the input file in the read counts, for example
 `changes:changes.jsonl`. When names collide, the next file gets `#2`, then `#3`.
@@ -242,6 +244,12 @@ report contains more than verdicts: IP addresses, ports, resolved DNS names,
 and — when host sources are used — process names, usernames, and **the
 message body of every timeline entry** you passed with `--events` /
 `--syslog` / `--audit` / `--changes`. See [SECURITY.md](https://github.com/serytia/netverdict/blob/main/SECURITY.md).
+The model it calls, Claude Opus 5.6, requires Anthropic's 30-day data
+retention. An organization with zero data retention gets an API error instead
+of the summary, unless Anthropic has cleared it for that model; the report
+itself is unaffected.
+With `--json`, the narrative summary goes to standard error: standard output
+carries nothing but the JSON.
 
 ## How it works
 
@@ -277,7 +285,7 @@ timezone, one with the extras installed, one against the built package.
 
 ## Validation status
 
-- **Validated**: 932 automated tests, green on Linux, Windows and macOS
+- **Validated**: over 1,100 automated tests, green on Linux, Windows and macOS
   (Python 3.11 to 3.13) and under a shifted timezone; depending on the
   platform and the installed extras, a few are skipped.
 - **Validated against a kernel**: 8 failure scenarios reproduced by a real
@@ -335,7 +343,9 @@ the tool you imagine; real execution describes the one that exists.
   answer are then matched by their transaction ID, and the verdict shows
   the beginning of the name followed by `...`; when the cut only takes the
   type, it shows as `?`. The transaction ID and the response code (RCODE)
-  live in the first 12 bytes of the message. What the cut mostly skews is
+  live in the first 12 bytes of the message; the other half of an extended
+  code (BADVERS, BADCOOKIE) is in the OPT record, which is not read in a cut
+  answer: BADVERS then reads as NOERROR. What the cut mostly skews is
   how queries are grouped into resolutions and how answers are matched to
   them: without the whole name or without the type, two different queries
   can read as a single retried one, a retry as two queries, and an answer
@@ -485,6 +495,9 @@ the tool you imagine; real execution describes the one that exists.
   can cut the same bytes differently at each capture point, and `compare`
   then reports a loss that did not happen. Disable offload on the capture
   interfaces, or treat a NETWORK verdict from `compare` as a lead to confirm.
+  The same goes for two captures that do not cover the same time span: what a
+  connection exchanged before the second one started, or after it stopped, can
+  be counted as lost.
 - Capture duplicates (the same frame seen twice by `tcpdump -i any` on a
   host with a bridge or a VLAN sub-interface) are dropped when two packets
   are identical in everything that was read and less than 100 µs apart. Two
@@ -624,10 +637,6 @@ the tool you imagine; real execution describes the one that exists.
   on one half. Prefer an IANA name (`Europe/Paris`), which handles DST. On an
   ambiguous hour (the one that exists twice at fall-back), the first
   occurrence is kept.
-- **Changes and DNS or UDP transactions.** The change window is still
-  bounded by the capture's TCP packets (15 minutes before the first, up to
-  the last). In a capture that mixes TCP with DNS or UDP, a change outside
-  that window is not linked, even if it precedes a DNS or UDP transaction.
 - **Late-applied policies.** Suspects are searched up to 300 s before a
   transaction starts. An Intune policy changed earlier is not linked, even if
   the device only applied it later.
