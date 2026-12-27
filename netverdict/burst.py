@@ -40,7 +40,8 @@ class BurstEvent(TimelineEvent):
     savent rien la traitent comme un evenement normal ; ceux qui veulent le
     detail testent `isinstance`.
 
-    end             : fin du dernier seau (epoch, UTC), donc `end - ts` = duree.
+    ts              : date de la premiere ligne de la rafale.
+    end             : fin de la seconde ou tombe la derniere, `end - ts` = duree.
     lines           : nombre de lignes de la rafale.
     peak_per_min    : le seau le plus haut, ramene a la minute.
     baseline_per_min: le rythme habituel du couple (host, ident), a la minute.
@@ -98,6 +99,27 @@ def _baseline(counts: list[int]) -> float:
     return float(median(sorted(counts)[:-2]))
 
 
+def _coeur(lignes: list[TimelineEvent], rythme: float) -> list[TimelineEvent]:
+    """Les lignes de la rafale, sans le bruit de fond qui l'entoure.
+
+    La suite de lignes qui depasse le plus `rythme` lignes par seconde (somme
+    maximale, en une passe). Un seau, lui, commence a la minute ronde : dater
+    la rafale de son seau faisait dire « commencee pendant le scan » d'une
+    rafale venue 41 s apres.
+    """
+    debut = fin = depart = 0
+    somme = record = 0.0
+    for i, e in enumerate(lignes):
+        if i:
+            somme -= rythme * (e.ts - lignes[i - 1].ts)
+        if somme <= 0:
+            depart, somme = i, 0.0
+        somme += 1
+        if somme > record:
+            debut, fin, record = depart, i, somme
+    return lignes[debut:fin + 1]
+
+
 def detect_bursts(events: Iterable[TimelineEvent], bucket_s: int = 60,
                   min_lines: int = 200, ratio: int = 20) -> list[TimelineEvent]:
     """Repere les rafales dans une liste d'evenements deja normalises.
@@ -129,6 +151,7 @@ def detect_bursts(events: Iterable[TimelineEvent], bucket_s: int = 60,
 
     rafales: list[TimelineEvent] = []
     for (host, ident), evs in groupes.items():
+        evs.sort(key=lambda e: e.ts)
         seaux: dict[int, list[TimelineEvent]] = defaultdict(list)
         for e in evs:
             seaux[_bucket_of(e.ts, bucket_s)].append(e)
@@ -140,9 +163,20 @@ def detect_bursts(events: Iterable[TimelineEvent], bucket_s: int = 60,
         # Facteur de mise a la minute : les seuils se raisonnent en
         # lignes/minute quelle que soit la taille du seau choisie.
         par_min = 60.0 / bucket_s
+        fini = float("-inf")
         for run in _runs(chauds, bucket_s):
-            lignes = [e for b in run for e in seaux[b]]
-            debut, fin = run[0], run[-1] + bucket_s
+            # Un seau de plus de chaque cote : une rafale commence rarement a
+            # la minute ronde, et ses premieres lignes peuvent tomber dans un
+            # seau reste sous le seuil. `fini` : deux rafales ne se partagent
+            # pas les lignes du seau qui les separe.
+            autour = range(run[0] - bucket_s, run[-1] + 2 * bucket_s, bucket_s)
+            # Un cinquieme du seuil, donc au moins quatre fois le rythme
+            # habituel (`ratio` vaut 20) : le bruit de fond reste dehors, et un
+            # silence de quelques secondes ne raccourcit pas la rafale.
+            lignes = _coeur([e for b in autour for e in seaux.get(b, ())
+                             if e.ts > fini], seuil / (5 * bucket_s))
+            debut, fini = lignes[0].ts, lignes[-1].ts
+            fin = fini + 1.0      # le syslog date a la seconde
             pic = round(max(len(seaux[b]) for b in run) * par_min)
             base_min = round(base * par_min)
             # Le message le plus frequent DE LA RAFALE, pas du groupe entier :

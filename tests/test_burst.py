@@ -182,8 +182,61 @@ def test_horodatage_negatif_ne_melange_pas_les_seaux():
     entiere qui tronquerait vers zero rangerait -30 s et +30 s dans le meme
     seau."""
     evs = [_ev(-30.0 + i * 0.03) for i in range(900)]
-    r = detect_bursts(evs)[0]
-    assert r.ts == -60.0 and r.end == 0.0
+    r, = detect_bursts(evs)
+    assert (r.ts, r.end) == (-30.0, evs[-1].ts + 1.0)
+    # -30 s et +30 s : deux minutes, 150 lignes chacune, sous le seuil.
+    assert detect_bursts([_ev(s) for s in (-30.0, 30.0)] * 150) == []
+
+
+# --- 2 bis. L'heure de la rafale : celle de ses lignes, pas de sa minute ----
+
+def _serre(debut: float, n: int, par_seconde: int = 50, **kw) -> list[TimelineEvent]:
+    """`n` lignes a partir de T0 + `debut`, datees a la seconde comme un syslog."""
+    return [_ev(T0 + debut + i // par_seconde, **kw) for i in range(n)]
+
+
+def test_la_rafale_est_datee_de_ses_lignes_et_non_de_sa_minute():
+    """Datee de la minute ronde, une rafale venue 41 s apres la fin d'un scan
+    sortait « commencee pendant le scan »."""
+    r, = detect_bursts(_serre(45, 600))
+    assert (r.ts, r.end, r.lines) == (T0 + 45, T0 + 57, 600)
+    assert r.message.startswith("600 lines in 12 s (peak 600/min")
+
+
+def test_tout_dans_la_meme_seconde_dure_une_seconde():
+    r, = detect_bursts([_ev(T0 + 45)] * 200)
+    assert (r.ts, r.end, r.lines) == (T0 + 45, T0 + 46, 200)
+
+
+def test_le_bruit_de_fond_de_la_minute_n_avance_pas_la_rafale():
+    """Le cas ordinaire : le programme ecrit deja, puis s'emballe. Sa premiere
+    ligne de la minute n'est pas la premiere de la rafale."""
+    fond = _calme(10, 30)
+    r, = detect_bursts(fond + _serre(20 * 60 + 45, 600))
+    assert (r.ts, r.end) == (T0 + 20 * 60 + 45, T0 + 20 * 60 + 57)
+    # Les lignes de fond tombees dans ces 12 s en font partie, pas les autres.
+    assert 600 <= r.lines <= 602
+    assert (r.peak_per_min, r.baseline_per_min) == (610, 10)
+
+
+def test_une_rafale_a_cheval_commence_avant_la_minute_qui_la_revele():
+    """100 lignes a la fin d'une minute, sous le seuil, puis 1 200 : c'est la
+    premiere des 1 300 qui date la rafale."""
+    r, = detect_bursts(_calme(2, 40) + _serre(30 * 60 + 58, 1300))
+    assert (r.ts, r.end) == (T0 + 30 * 60 + 58, T0 + 30 * 60 + 84)
+    assert 1300 <= r.lines <= 1302
+
+
+def test_un_silence_dans_la_rafale_ne_la_raccourcit_pas():
+    r, = detect_bursts(_serre(5, 150) + _serre(55, 150))
+    assert (r.ts, r.end, r.lines) == (T0 + 5, T0 + 58, 300)
+
+
+def test_deux_rafales_ne_se_partagent_pas_les_lignes_qui_les_separent():
+    """La minute du milieu reste sous le seuil et touche les deux."""
+    evs = _rafale(300, seau=40) + _rafale(150, seau=41) + _rafale(300, seau=42)
+    a, b = detect_bursts(_calme(2, 20) + evs)
+    assert (a.ts, a.lines, b.ts, b.lines) == (T0 + 2400, 450, T0 + 2520, 300)
 
 
 # --- 3. Non-regression sur le corpus de demonstration -----------------------

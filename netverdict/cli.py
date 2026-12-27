@@ -14,6 +14,13 @@ from . import __version__
 from .i18n import LANGS, resolve_lang, t
 
 
+def _erreur(message: str) -> None:
+    """Un message d'erreur cite un nom de fichier, parfois choisi par un tiers :
+    une sequence de terminal n'y passe pas plus que dans le rapport."""
+    from .timeline import clean_changes_text
+    print(clean_changes_text(message), file=sys.stderr)
+
+
 def _lire_capture(chemin: str, lang: str, *, nomme: bool = False):
     """La capture, ou None quand elle ne se lit pas : la raison est alors dite
     sur la sortie d'erreur, et la commande rend 2. Un seul chemin pour analyze
@@ -41,7 +48,7 @@ def _lire_capture(chemin: str, lang: str, *, nomme: bool = False):
         # ressortir avec le code d'un verdict (revue du 16/08/2026).
         message = t("err.capture_corrupt", lang, path=chemin,
                     e=type(e).__name__)
-    print(message, file=sys.stderr)
+    _erreur(message)
     return None
 
 
@@ -67,7 +74,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         dns_rules = load_dns_rules(args.rules)
         udp_rules = load_udp_rules(args.rules)
     except RuleError as e:
-        print(t("err.rules", lang, e=e), file=sys.stderr)
+        _erreur(t("err.rules", lang, e=e))
         return 2
 
     cap = _lire_capture(args.capture, lang)
@@ -178,7 +185,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
              for c in conversations],
             udp_rules, lang)
     except RuleError as e:
-        print(t("err.rules", lang, e=e), file=sys.stderr)
+        _erreur(t("err.rules", lang, e=e))
         return 2
 
     snapshot = None
@@ -190,7 +197,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         try:
             snapshot = HostSnapshot.load(args.snapshot, lang)
         except (ValueError, OSError) as e:
-            print(f"--snapshot {args.snapshot}: {e}", file=sys.stderr)
+            _erreur(f"--snapshot {args.snapshot}: {e}")
             return 2
 
     # Fuseau valide AVANT toute lecture : une faute de frappe doit se dire
@@ -206,7 +213,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         try:
             syslog_tz = parse_tz(args.syslog_tz, lang)
         except ValueError as e:
-            print(f"--syslog-tz: {e}", file=sys.stderr)
+            _erreur(f"--syslog-tz: {e}")
             return 2
 
     timeline = None
@@ -222,7 +229,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             try:
                 evs, st = evtx.parse(path, lang)
             except (ValueError, OSError) as e:
-                print(f"--events {path}: {e}", file=sys.stderr)
+                _erreur(f"--events {path}: {e}")
                 return 2
             timeline.add_source(f"events:{Path(path).name}", evs, st)
         # Ancre de datation RFC3164 = la capture, pas l'horloge du poste :
@@ -230,11 +237,13 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         # sinon date de l'annee courante et sortirait de la fenetre.
         syslog_anchor = None
         # `is not None` et non la veracite : l'epoch 0 est une VALEUR (pcap
-        # synthetique ou anonymise), pas une absence. Un `if cap.t_last:`
+        # synthetique ou anonymise), pas une absence. Un simple `if`
         # retombait alors sur l'horloge du POSTE pour dater les lignes RFC3164,
         # sans le moindre signal — meme panne muette que celle corrigee dans
         # correlate.py, et elle deplace les evenements de plusieurs decennies.
-        if cap.t_last is not None:
+        # Tous protocoles : une capture DNS ou UDP seule a une date, elle aussi.
+        fin_capture = cap.t_fin_fiable
+        if fin_capture is not None:
             from datetime import datetime as _dt, timezone as _tz
             try:
                 # Ancre AWARE en UTC, jamais naive locale : sous Windows
@@ -246,7 +255,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 # le rapport affirmait « aucun changement detecte ». Avec un
                 # fuseau explicite, fromtimestamp n'appelle jamais localtime
                 # et le calcul est de l'arithmetique pure (audit du 26/07).
-                syslog_anchor = _dt.fromtimestamp(cap.t_last, _tz.utc)
+                syslog_anchor = _dt.fromtimestamp(fin_capture, _tz.utc)
             except (OSError, OverflowError, ValueError):
                 syslog_anchor = None
         for path in args.syslog:
@@ -255,7 +264,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 evs, st = syslog_src.parse(path, now=syslog_anchor,
                                            tz=syslog_tz, lang=lang)
             except (ValueError, OSError) as e:
-                print(f"--syslog {path}: {e}", file=sys.stderr)
+                _erreur(f"--syslog {path}: {e}")
                 return 2
             # Rafales : detectees ICI et non dans syslog.parse(), qui doit
             # rester un pur etage decoder (contrat de timeline.py) et dont les
@@ -271,7 +280,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             try:
                 evs, st = auditd.parse(path, lang)
             except (ValueError, OSError) as e:
-                print(f"--audit {path}: {e}", file=sys.stderr)
+                _erreur(f"--audit {path}: {e}")
                 return 2
             timeline.add_source(f"audit:{Path(path).name}", evs, st)
         for path in args.changes:
@@ -279,7 +288,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             try:
                 evs, st = changes.parse(path, lang)
             except (ValueError, OSError) as e:
-                print(f"--changes: {e}", file=sys.stderr)
+                _erreur(f"--changes: {e}")
                 return 2
             timeline.add_source(f"changes:{Path(path).name}", evs, st)
     # Balayages de ports : lus dans la CAPTURE, donc disponibles meme sans
@@ -299,12 +308,15 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         # une ligne de comptabilite fausse a cote d'un fait vrai.
         timeline.events.extend(balayages)
         timeline.events.sort(key=lambda e: e.ts)
-    # Comparer les heures avant que la fenetre TCP retire les changements.
+    # Comparer les heures avant que la fenetre retire les changements.
     clock_mismatch = capture_clock_mismatch(cap, timeline)
-    if timeline is not None:
+    if timeline is not None and cap.tcp_packets:
         # Fenetre : les changements des 15 min qui precedent la capture ;
-        # rien apres sa fin ne peut expliquer ce qu'elle contient.
-        timeline = timeline.window(cap.t_first, cap.t_last)
+        # rien apres sa fin ne peut expliquer ce qu'elle contient. Ses bornes
+        # sont celles de TOUS les paquets : un seul SYN avant une panne UDP
+        # arretait la chronologie a ce SYN, et le changement qui l'expliquait
+        # n'etait plus propose.
+        timeline = timeline.window(cap.t_first_seen, cap.t_fin_fiable)
 
     # UN seul rendu JSON, partage entre --json et --explain. Deux appels
     # separes avaient deja diverge une fois : celui d'--explain omettait le
@@ -508,7 +520,7 @@ def cmd_rules(args: argparse.Namespace) -> int:
         rules = (load_rules(args.rules) + load_dns_rules(args.rules)
                  + load_udp_rules(args.rules))
     except RuleError as e:
-        print(t("err.rules", lang, e=e), file=sys.stderr)
+        _erreur(t("err.rules", lang, e=e))
         return 2
     # Le JETON de verdict est garde tel quel ici, et non son libelle : cette
     # sortie sert a ecrire des regles (--rules), donc a manipuler des

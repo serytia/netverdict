@@ -294,8 +294,8 @@ class Capture:
     icmp_events: list[IcmpEvent] = field(default_factory=list)
     dns_msgs: list["DnsMsg"] = field(default_factory=list)
     stats: ParseStats = field(default_factory=ParseStats)
-    # Horodatage du dernier paquet lu, TOUS protocoles confondus. Distinct de
-    # t_last, qui ne parle que du TCP : une resolution DNS restee sans reponse
+    # Horodatage du dernier paquet lu, TOUS protocoles confondus, et pas du
+    # dernier paquet TCP : une resolution DNS restee sans reponse
     # doit etre bornee par la fin REELLE de la capture, sinon on la declarerait
     # « sans reponse » alors que la capture s'est simplement arretee avant.
     t_last_seen: Optional[float] = None
@@ -307,14 +307,6 @@ class Capture:
     t_avant_dernier: Optional[float] = None
     # Minimum tous protocoles, y compris si les trames sont desordonnees.
     t_first_seen: Optional[float] = None
-
-    @property
-    def t_first(self) -> Optional[float]:
-        return self.tcp_packets[0].ts if self.tcp_packets else None
-
-    @property
-    def t_last(self) -> Optional[float]:
-        return self.tcp_packets[-1].ts if self.tcp_packets else None
 
     @property
     def t_fin_fiable(self) -> Optional[float]:

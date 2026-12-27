@@ -102,8 +102,9 @@ Voici un export `changements.jsonl` de deux lignes.
 {"ts":"2026-12-06T08:31:00Z","message":"Spouleur redemarre","host":"pc-17","category":"service","severity":1}
 ```
 
-La fenetre commence 15 minutes avant le premier paquet TCP et se termine au
-dernier paquet TCP. Sans paquet TCP, toutes les dates importees sont conservees.
+La fenetre commence 15 minutes avant le premier paquet de la capture et se
+termine au dernier, quel que soit leur protocole. Sans paquet TCP, toutes les
+dates importees sont conservees.
 Pour chaque evenement ou suspect importe, `source` nomme le producteur et
 `source_file` designe le fichier dans les compteurs, par exemple
 `changes:changements.jsonl`. En cas de collision, les fichiers suivants
@@ -702,11 +703,6 @@ imagine ; l'execution reelle decrit celui qui existe.
   (`Europe/Paris`), qui gere l'heure d'ete. Sur une heure ambigue (celle qui
   existe deux fois lors du retour a l'heure d'hiver), la premiere occurrence
   est retenue.
-- **Changements et transactions DNS ou UDP.** La fenetre des changements
-  reste bornee par les paquets TCP de la capture (15 min avant le premier,
-  jusqu'au dernier). Dans une capture qui melange TCP et DNS ou UDP, un
-  changement hors de cette fenetre n'est pas rattache, meme s'il precede une
-  transaction DNS ou UDP.
 - **Strategie appliquee avec retard.** Un suspect est cherche jusqu'a 300 s
   avant le debut d'une transaction. Une strategie Intune modifiee plus tot
   n'est pas rattachee, meme si le poste ne l'a appliquee qu'ensuite.

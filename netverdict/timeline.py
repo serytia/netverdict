@@ -238,10 +238,10 @@ class Timeline:
 
     def add_source(self, name: str, events: Iterable[TimelineEvent],
                    stats: SourceStats) -> None:
-        is_changes = name.startswith("changes:")
-        if is_changes:
-            # Deux noms differents peuvent aussi devenir identiques a l'affichage.
-            name = clean_changes_text(name)
+        # Le nom d'un fichier est choisi par celui qui l'envoie, comme son
+        # contenu. Nettoyer AVANT de chercher une collision : deux noms
+        # differents peuvent devenir identiques a l'affichage.
+        name = clean_changes_text(name)
         # Deux fichiers homonymes (hostA/syslog.log, hostB/syslog.log) ne
         # doivent pas ecraser leurs stats : suffixe de collision.
         key = name
@@ -249,7 +249,7 @@ class Timeline:
         while key in self.stats:
             key = f"{name}#{n}"
             n += 1
-        if is_changes:
+        if name.startswith("changes:"):
             for event in events:
                 event.source_file = key
                 self.events.append(event)

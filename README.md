@@ -132,8 +132,9 @@ Here is a two-line `changes.jsonl` export.
 {"ts":"2026-12-06T08:31:00Z","message":"Spooler restarted","host":"pc-17","category":"service","severity":1}
 ```
 
-The timeline window starts 15 minutes before the first TCP packet and ends
-at the last TCP packet. With no TCP packets, all imported times are kept.
+The timeline window starts 15 minutes before the first packet of the capture
+and ends at the last one, whatever their protocol. With no TCP packets, all
+imported times are kept.
 For each imported event and suspect, `source` names the producer and
 `source_file` identifies the input file in the read counts, for example
 `changes:changes.jsonl`. When names collide, the next file gets `#2`, then `#3`.
@@ -624,10 +625,6 @@ the tool you imagine; real execution describes the one that exists.
   on one half. Prefer an IANA name (`Europe/Paris`), which handles DST. On an
   ambiguous hour (the one that exists twice at fall-back), the first
   occurrence is kept.
-- **Changes and DNS or UDP transactions.** The change window is still
-  bounded by the capture's TCP packets (15 minutes before the first, up to
-  the last). In a capture that mixes TCP with DNS or UDP, a change outside
-  that window is not linked, even if it precedes a DNS or UDP transaction.
 - **Late-applied policies.** Suspects are searched up to 300 s before a
   transaction starts. An Intune policy changed earlier is not linked, even if
   the device only applied it later.

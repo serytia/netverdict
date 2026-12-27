@@ -17,11 +17,15 @@ concernent, et il faut TOUJOURS les deux pour obtenir une connexion :
       comm="curl" exe="/usr/bin/curl" key="netverdict_connect"
   type=SOCKADDR msg=audit(1785018155.501:12345): saddr=02000050AC10000A...
 
-Le nombre apres ':' dans msg=audit(TIMESTAMP:SERIAL) est le SERIAL : c'est
-LA cle de jointure entre les deux records d'un meme appel systeme. En
-pratique les deux lignes sont adjacentes (le noyau les ecrit dos a dos) mais
-RIEN NE LE GARANTIT (un autre thread/process peut ecrire un record entre les
-deux, auditd peut aussi reordonner sous charge) : on indexe par serial,
+Le nombre apres ':' dans msg=audit(TIMESTAMP:SERIAL) est le SERIAL. Il
+repart de zero a chaque demarrage, et chaque machine a le sien : dans un
+journal central (prefixe node=), deux machines portent les memes numeros. LA
+cle de jointure entre les deux records d'un meme appel systeme est donc
+l'identifiant entier, (node, TIMESTAMP, SERIAL) ; avec le SERIAL seul, une
+connexion etait attribuee au process d'une autre machine. En pratique les
+deux lignes sont adjacentes (le noyau les ecrit dos a dos) mais RIEN NE LE
+GARANTIT (un autre thread/process peut ecrire un record entre les deux,
+auditd peut aussi reordonner sous charge) : on indexe par identifiant,
 jamais par position.
 
 PIEGE (documente, verifie a la main) : syscall=42 n'est "connect" QUE sur
@@ -112,7 +116,7 @@ _AF_INET6 = 10
 # node=<hote> optionnel apparait sur les journaux centralises/multi-hotes
 # (log_format ENRICHED ou remote logging) -- tolere sans etre exige.
 _RECORD_RE = re.compile(
-    r'^(?:node=\S+\s+)?type=(?P<type>\S+)\s+'
+    r'^(?:node=(?P<node>\S+)\s+)?type=(?P<type>\S+)\s+'
     r'msg=audit\((?P<ts>\d+(?:\.\d+)?):(?P<serial>\d+)\):\s?(?P<rest>.*)$'
 )
 
@@ -217,8 +221,8 @@ def parse(path: str | Path,
     """Point d'entree du contrat sources/*.py (voir timeline.py).
 
     Deux passes sur le fichier : la premiere indexe chaque record SYSCALL et
-    SOCKADDR par son serial (msg=audit(...:SERIAL)) sans supposer qu'ils sont
-    adjacents ; la seconde joint les deux par serial et n'emet une
+    SOCKADDR par son identifiant (node, date, serial) sans supposer qu'ils sont
+    adjacents ; la seconde joint les deux par cet identifiant et n'emet une
     connexion que si le SYSCALL a reussi ET qu'un SOCKADDR (IPv4/IPv6) lui
     correspond. Trie par ts croissant avant de retourner.
     """
@@ -232,11 +236,11 @@ def parse(path: str | Path,
     stats = SourceStats()
     saw_valid_record = False
 
-    # serial -> (ts, fields) pour SYSCALL ; serial -> (dst_ip, dst_port) pour
-    # les SOCKADDR IP valides. Un serial peut n'apparaitre que d'un cote (pas
-    # de crash, juste pas de connexion produite).
-    syscalls: dict[int, tuple[float, dict[str, str]]] = {}
-    sockaddrs: dict[int, tuple[str, int]] = {}
+    # identifiant -> (ts, fields) pour SYSCALL ; identifiant -> (dst_ip,
+    # dst_port) pour les SOCKADDR IP valides. Un identifiant peut n'apparaitre
+    # que d'un cote (pas de crash, juste pas de connexion produite).
+    syscalls: dict[tuple, tuple[float, dict[str, str]]] = {}
+    sockaddrs: dict[tuple, tuple[str, int]] = {}
 
     for line in text.splitlines():
         stats.total_lines += 1
@@ -246,11 +250,11 @@ def parse(path: str | Path,
             continue
         saw_valid_record = True
         rtype = m.group("type")
-        serial = int(m.group("serial"))
+        cle = m.group("node", "ts", "serial")
 
         if rtype == "SYSCALL":
             ts = float(m.group("ts"))
-            syscalls[serial] = (ts, _parse_fields(m.group("rest")))
+            syscalls[cle] = (ts, _parse_fields(m.group("rest")))
         elif rtype == "SOCKADDR":
             fields = _parse_fields(m.group("rest"))
             saddr_hex = fields.get("saddr")
@@ -259,7 +263,7 @@ def parse(path: str | Path,
                 stats.unparsed += 1
                 continue
             try:
-                sockaddrs[serial] = _decode_saddr(saddr_hex)
+                sockaddrs[cle] = _decode_saddr(saddr_hex)
             except _NotIpFamily:
                 pass  # valide, hors sujet (AF_UNIX...) : pas unparsed.
             except ValueError:
@@ -268,7 +272,7 @@ def parse(path: str | Path,
         # hors sujet pour ce parseur -- ni parsed ni unparsed.
 
     events: list[TimelineEvent] = []
-    for serial, (ts, fields) in syscalls.items():
+    for cle, (ts, fields) in syscalls.items():
         # ON NE FILTRE PAS SUR success. Deux raisons, les deux verifiees sur
         # un journal reel (lab kernel, 26/07) :
         #
@@ -285,7 +289,7 @@ def parse(path: str | Path,
         # Le garde-fou contre les faux positifs reste la famille d'adresse
         # (AF_UNIX et consorts sont deja ecartes au decodage) et la jointure
         # elle-meme, qui exige une correspondance de destination.
-        dst = sockaddrs.get(serial)
+        dst = sockaddrs.get(cle)
         if dst is None:
             continue  # SYSCALL sans SOCKADDR correspondant : rien a joindre.
         dst_ip, dst_port = dst
